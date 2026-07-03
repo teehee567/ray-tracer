@@ -9,9 +9,9 @@ rust-version = "1.85.0"
 anyhow = "1"
 bincode = "2"
 crossbeam-channel = "0.5.15"
-egui = "0.34"
-egui-winit = { version = "0.34", default-features = false, features = ["clipboard"] }
-egui_plot = "0.35"
+egui = "0.35"
+egui-winit = { version = "0.35", default-features = false, features = ["clipboard"] }
+egui_plot = "0.36"
 glam = { version = "0.33", features = ["serde"] }
 gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_specular", "KHR_materials_transmission", "KHR_texture_transform", "extensions"] }
 image = "0.25"
@@ -20,7 +20,7 @@ notify = "8.2.0"
 notify-debouncer-mini = "0.7.0"
 png = "0.18"
 pretty_env_logger = "0.5"
-quick-xml = "0.40"
+quick-xml = "0.41"
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
