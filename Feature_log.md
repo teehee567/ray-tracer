@@ -5,6 +5,10 @@
 - [x] full screen or atleast larger screen size
 - [x] move mouse around
 - [x] shader hot reload + scene/material reload
+
+- [ ] hdr float accumulator, use r32g32b32a32 for accumulator
+- [ ] spirv reflection for descriptor layout
+
 - [ ] material inspector
 - [ ] debug channel for albedo and roughness/metallic and stuff so i can finaly fix bsdf
 - [ ] pixel path probe
