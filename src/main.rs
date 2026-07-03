@@ -28,6 +28,9 @@ pub use types::*;
 use app::{RenderController, SceneReloader, ShaderReloader};
 use vulkan::VulkanRenderer;
 
+const TARGET_GUI_FPS: u64 = 240;
+const GUI_FRAME_CAP: Duration = Duration::from_micros(1_000_000 / TARGET_GUI_FPS);
+
 struct AppState {
     window: Window,
     render_controller: RenderController,
@@ -125,8 +128,6 @@ impl ApplicationHandler for App {
         }
         if Instant::now() >= state.next_repaint {
             state.window.request_redraw();
-            // RedrawRequested reschedules precisely; this only stops re-requests
-            // while the redraw is still queued.
             state.next_repaint = Instant::now() + Duration::from_millis(100);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_repaint));
@@ -147,12 +148,10 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::RedrawRequested => {
                 let outcome = state.gui.run_frame(&state.window);
-                // Held camera keys produce no window events, so poll at ~250 Hz
-                // while the pose is changing. 100 ms cap keeps the perf panel live.
                 let delay = if outcome.camera_active {
                     Duration::from_millis(4)
                 } else {
-                    outcome.repaint_delay.min(Duration::from_millis(100))
+                    outcome.repaint_delay.min(GUI_FRAME_CAP)
                 };
                 state.next_repaint = Instant::now() + delay;
             }
