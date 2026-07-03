@@ -1,5 +1,6 @@
 use std::mem;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use super::GuiData;
 use crate::app::camera_controller::{CameraController, CameraInput};
@@ -45,6 +46,11 @@ impl GuiState {
     pub fn take_latest(&mut self) -> Option<Arc<GuiFrame>> {
         self.latest.take()
     }
+
+    /// Whether a new GUI frame is waiting to be presented.
+    pub fn has_pending(&self) -> bool {
+        self.latest.is_some()
+    }
 }
 
 /// Thread-safe handle to the GUI state.
@@ -53,6 +59,15 @@ pub type GuiShared = Arc<RwLock<GuiState>>;
 /// Create a new shared GUI state used to communicate with the render worker.
 pub fn create_shared_state() -> GuiShared {
     Arc::new(RwLock::new(GuiState::default()))
+}
+
+/// What the main thread should do after an egui pass.
+pub struct FrameOutcome {
+    /// How long egui is happy to wait before the next pass.
+    pub repaint_delay: Duration,
+    /// True while camera input is changing the pose (needs continuous repaints,
+    /// since held keys produce no fresh window events).
+    pub camera_active: bool,
 }
 
 /// GPU-ready GUI frame data.
@@ -80,6 +95,54 @@ pub struct GuiFrontend {
 
     camera: CameraController,
     render_sender: Sender<RenderCommand>,
+
+    // Phase 0 measurement: CPU cost of the egui pass, logged at 1 Hz.
+    egui_perf: EguiPassPerf,
+}
+
+/// Accumulates egui pass CPU timings and logs an average once per second.
+struct EguiPassPerf {
+    window_start: Instant,
+    frames: u32,
+    ui_ms: f64,
+    tessellate_ms: f64,
+    total_ms: f64,
+}
+
+impl EguiPassPerf {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            frames: 0,
+            ui_ms: 0.0,
+            tessellate_ms: 0.0,
+            total_ms: 0.0,
+        }
+    }
+
+    fn record(&mut self, ui_ms: f64, tessellate_ms: f64, total_ms: f64) {
+        self.frames += 1;
+        self.ui_ms += ui_ms;
+        self.tessellate_ms += tessellate_ms;
+        self.total_ms += total_ms;
+
+        let elapsed = self.window_start.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            let n = self.frames as f64;
+            log::info!(
+                "egui pass: {:.1}/s, avg total {:.2} ms (ui {:.2} ms, tessellate {:.2} ms)",
+                n / elapsed,
+                self.total_ms / n,
+                self.ui_ms / n,
+                self.tessellate_ms / n,
+            );
+            self.window_start = Instant::now();
+            self.frames = 0;
+            self.ui_ms = 0.0;
+            self.tessellate_ms = 0.0;
+            self.total_ms = 0.0;
+        }
+    }
 }
 
 impl GuiFrontend {
@@ -119,14 +182,18 @@ impl GuiFrontend {
 
             camera: CameraController::from_camera(&initial_camera),
             render_sender,
+
+            egui_perf: EguiPassPerf::new(),
         }
     }
 
-    pub fn handle_event(&mut self, window: &Window, event: &WindowEvent) {
-        let _ = self.state.on_window_event(window, event);
+    /// Feed a window event to egui; returns true when egui wants a repaint for it.
+    pub fn handle_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        self.state.on_window_event(window, event).repaint
     }
 
-    pub fn run_frame(&mut self, window: &Window) {
+    pub fn run_frame(&mut self, window: &Window) -> FrameOutcome {
+        let frame_start = Instant::now();
         self.poll_gui_data();
 
         let size = window.inner_size();
@@ -149,17 +216,28 @@ impl GuiFrontend {
         let panel_height = self.panel_height;
         let pixels_per_point = self.pixels_per_point;
 
+        let ui_start = Instant::now();
         let full_output = self.ctx.run_ui(raw_input, |ui| {
             self.panels
                 .draw(ui, &mut self.gui_data, panel_height, pixels_per_point);
         });
+        let ui_ms = ui_start.elapsed().as_secs_f64() * 1000.0;
+
+        // egui's own repaint request (animations, spinners); MAX when idle.
+        let repaint_delay = full_output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
 
         self.state
             .handle_platform_output(window, full_output.platform_output);
 
+        let tessellate_start = Instant::now();
         let clipped = self
             .ctx
             .tessellate(full_output.shapes, self.pixels_per_point);
+        let tessellate_ms = tessellate_start.elapsed().as_secs_f64() * 1000.0;
 
         let panel_width_px = panel_width_pixels(self.pixels_per_point);
         let height_px = self.panel_height.max(1);
@@ -178,11 +256,19 @@ impl GuiFrontend {
             state.update(frame);
         }
 
-        self.update_camera();
+        let camera_active = self.update_camera();
+
+        let total_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        self.egui_perf.record(ui_ms, tessellate_ms, total_ms);
+
+        FrameOutcome {
+            repaint_delay,
+            camera_active,
+        }
     }
 
     // sampe from egui
-    fn update_camera(&mut self) {
+    fn update_camera(&mut self) -> bool {
         let wants_keyboard = self.ctx.egui_wants_keyboard_input();
         let wants_pointer = self.ctx.egui_wants_pointer_input();
 
@@ -212,6 +298,9 @@ impl GuiFrontend {
             let _ = self
                 .render_sender
                 .try_send(RenderCommand::SetCamera { location, rotation });
+            true
+        } else {
+            false
         }
     }
 

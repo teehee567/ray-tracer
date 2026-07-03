@@ -26,7 +26,9 @@ pub struct PathTracer {
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub descriptor_pool: vk::DescriptorPool,
     pub descriptor_sets: Vec<vk::DescriptorSet>,
-    pub uniform_buffer: Buffer,
+    /// One per offscreen slot: a slot's UBO is only written when its frame
+    /// fence has signaled, so host writes never race in-flight dispatches.
+    pub uniform_buffers: Vec<Buffer>,
     pub ssbo: Buffer,
     pub accumulator: Image,
     pub framebuffer_images: Vec<Image>,
@@ -64,11 +66,15 @@ impl PathTracer {
             Self::create_targets(ctx, extent.width, extent.height, format)?;
 
         // scene buffers
-        let uniform_buffer = Buffer::new_host(
-            ctx,
-            size_of::<CameraBufferObject>() as u64,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-        )?;
+        let uniform_buffers = (0..OFFSCREEN_FRAME_COUNT)
+            .map(|_| {
+                Buffer::new_host(
+                    ctx,
+                    size_of::<CameraBufferObject>() as u64,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let scene_sizes = buffer_sizes(scene);
         // pad so the dummy descriptor ranges bound for empty regions
@@ -151,7 +157,7 @@ impl PathTracer {
             descriptor_pool,
             &descriptors::SceneBindings {
                 framebuffer_images: &framebuffer_images,
-                uniform_buffer: &uniform_buffer,
+                uniform_buffers: &uniform_buffers,
                 ssbo: &ssbo,
                 scene_sizes: &scene_sizes,
                 accumulator_view: accumulator.view,
@@ -168,7 +174,7 @@ impl PathTracer {
             descriptor_set_layout,
             descriptor_pool,
             descriptor_sets,
-            uniform_buffer,
+            uniform_buffers,
             ssbo,
             accumulator,
             framebuffer_images,
@@ -311,6 +317,23 @@ impl PathTracer {
         );
 
         if path_trace && render_extent.x > 0 && render_extent.y > 0 {
+            // Order this dispatch after earlier ones queue-wide: dispatches from
+            // separate submissions may overlap on the GPU, and they read-modify-
+            // write the same accumulator pixels. This also guarantees a frame-0
+            // (reset) dispatch overwrites anything stale still in flight.
+            let accumulate_barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[accumulate_barrier],
+                &[] as &[vk::BufferMemoryBarrier],
+                &[] as &[vk::ImageMemoryBarrier],
+            );
+
             device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -349,7 +372,9 @@ impl PathTracer {
         device.destroy_descriptor_pool(self.descriptor_pool, None);
         device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
 
-        self.uniform_buffer.destroy(device);
+        for buffer in &mut self.uniform_buffers {
+            buffer.destroy(device);
+        }
         self.ssbo.destroy(device);
         self.accumulator.destroy(device);
         for image in &mut self.framebuffer_images {

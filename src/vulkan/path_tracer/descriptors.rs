@@ -63,7 +63,7 @@ pub(super) unsafe fn create_pool(
 /// Everything the path tracer descriptor sets bind to.
 pub(super) struct SceneBindings<'a> {
     pub framebuffer_images: &'a [Image],
-    pub uniform_buffer: &'a Buffer,
+    pub uniform_buffers: &'a [Buffer],
     pub ssbo: &'a Buffer,
     pub scene_sizes: &'a [u64; 6],
     pub accumulator_view: vk::ImageView,
@@ -92,11 +92,6 @@ pub(super) unsafe fn create_sets(
     }
     let [bvh, materials, triangles, lights, emissive, cdf] = ssbo_infos.map(|i| [i]);
 
-    let uniform = [buffer_info(
-        bindings.uniform_buffer.buffer,
-        0,
-        std::mem::size_of::<CameraBufferObject>() as u64,
-    )];
     let accumulator = [image_info(
         vk::Sampler::null(),
         bindings.accumulator_view,
@@ -119,11 +114,20 @@ pub(super) unsafe fn create_sets(
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     )];
 
-    for (set, framebuffer) in sets.iter().zip(bindings.framebuffer_images) {
+    for ((set, framebuffer), uniform_buffer) in sets
+        .iter()
+        .zip(bindings.framebuffer_images)
+        .zip(bindings.uniform_buffers)
+    {
         let target = [image_info(
             vk::Sampler::null(),
             framebuffer.view,
             vk::ImageLayout::GENERAL,
+        )];
+        let uniform = [buffer_info(
+            uniform_buffer.buffer,
+            0,
+            std::mem::size_of::<CameraBufferObject>() as u64,
         )];
 
         let writes = [

@@ -32,7 +32,13 @@ vulkanalia = { version = "0.35", features = ["libloading", "provisional", "windo
 winit = "0.30"
 
 [profile.release]
-debug = 2
+debug = 2 # keep symbols for Instruments profiling
+lto = "thin"
+codegen-units = 1
+
+# keep debug builds (with validation on) usable: optimize dependencies only
+[profile.dev.package."*"]
+opt-level = 2
 
 [dev-dependencies]
 criterion = "0.8.2"

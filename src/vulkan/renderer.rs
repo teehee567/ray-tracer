@@ -168,11 +168,10 @@ impl VulkanRenderer {
     }
 
     pub fn reset_accumulator(&mut self) {
-        unsafe {
-            if let Err(e) = self.ctx.device.device_wait_idle() {
-                log::error!("reset_accumulator: device_wait_idle failed: {e}");
-            }
-        }
+        // No GPU stall needed: uniforms are per-slot (a slot is only rewritten
+        // after its fence signals) and the dispatch-order barrier in
+        // record_dispatch makes the frame-0 dispatch overwrite anything stale
+        // still in flight (alpha = 1 when frame == 0).
         self.frame = 0;
     }
 
@@ -282,7 +281,7 @@ impl VulkanRenderer {
         let path_trace = self.render_mode == RenderMode::PathTracer;
         // freeze accumulation counter if showing heatmap
         if path_trace {
-            self.update_uniform_buffer()?;
+            self.update_uniform_buffer(frame_index)?;
         }
         let render_extent = self.path_tracer.render_size();
         self.path_tracer.record_dispatch(
@@ -462,15 +461,14 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    unsafe fn update_uniform_buffer(&self) -> Result<()> {
+    unsafe fn update_uniform_buffer(&self, frame_index: usize) -> Result<()> {
         let mut ubo = self.scene.get_camera_controls();
         let render_extent = self.path_tracer.render_size();
         ubo.resolution = AUVec2(render_extent);
         ubo.view_port_uv = AVec2(viewport_uv(render_extent));
         ubo.time = Au32(self.frame as u32);
 
-        self.path_tracer
-            .uniform_buffer
+        self.path_tracer.uniform_buffers[frame_index]
             .write(&self.ctx.device, std::slice::from_ref(&ubo))
     }
 

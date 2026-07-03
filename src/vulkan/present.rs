@@ -62,7 +62,14 @@ pub(super) unsafe fn record_present_commands(
         .min(swapchain.extent.width.saturating_sub(frame.panel_width));
     let copy_h = frame.render_extent.y.min(swapchain.extent.height);
 
-    blit_path_trace_output(device, swapchain, frame, swapchain_image, copy_w, copy_h);
+    // In heatmap mode the path-trace image is stale and the composite pass
+    // covers the whole render region, so the clear + copy (and all its
+    // barriers) is dead work — the CLEAR-loadOp render pass below handles the
+    // background. Saving a frame still needs the transfer-src transition.
+    let blitted = !heatmap_params.active || frame.save_image.is_some();
+    if blitted {
+        blit_path_trace_output(device, swapchain, frame, swapchain_image, copy_w, copy_h);
+    }
 
     if heatmap_params.active {
         record_heatmap_prepass(
@@ -91,11 +98,19 @@ pub(super) unsafe fn record_present_commands(
             first_query,
             copy_w,
             copy_h,
+            blitted,
         )?;
         swap_layout_after = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
     }
 
-    finalize_layouts(device, swapchain, frame, swapchain_image, swap_layout_after);
+    finalize_layouts(
+        device,
+        swapchain,
+        frame,
+        swapchain_image,
+        swap_layout_after,
+        blitted,
+    );
 
     // end time
     device.cmd_write_timestamp(
@@ -340,33 +355,51 @@ unsafe fn record_swapchain_pass(
     first_query: u32,
     copy_w: u32,
     copy_h: u32,
+    blitted: bool,
 ) -> Result<()> {
     let command_buffer = frame.command_buffer;
 
-    cmd_image_barrier(
-        device,
-        command_buffer,
-        image_barrier(
-            swapchain_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::AccessFlags::TRANSFER_WRITE,
-            // loadop writes and reads for some reason
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
-            1,
-        ),
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-    );
+    if blitted {
+        cmd_image_barrier(
+            device,
+            command_buffer,
+            image_barrier(
+                swapchain_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                // loadop writes and reads for some reason
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+                1,
+            ),
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        );
+    }
 
     let render_area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent: swapchain.extent,
     };
-    let begin_info = vk::RenderPassBeginInfo::builder()
-        .render_pass(swapchain.render_pass)
+    // Without a preceding blit the pass clears from UNDEFINED itself; its
+    // external dependency covers the acquire-semaphore transition.
+    let render_pass = if blitted {
+        swapchain.render_pass
+    } else {
+        swapchain.render_pass_clear
+    };
+    let clear_values = [vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        },
+    }];
+    let mut begin_info = vk::RenderPassBeginInfo::builder()
+        .render_pass(render_pass)
         .framebuffer(swapchain.framebuffers[frame.swapchain_index])
         .render_area(render_area);
+    if !blitted {
+        begin_info = begin_info.clear_values(&clear_values);
+    }
 
     device.cmd_begin_render_pass(command_buffer, &begin_info, vk::SubpassContents::INLINE);
 
@@ -409,24 +442,27 @@ unsafe fn finalize_layouts(
     frame: &PresentFrame,
     swapchain_image: vk::Image,
     swap_layout_after: vk::ImageLayout,
+    blitted: bool,
 ) {
     let command_buffer = frame.command_buffer;
 
-    // path traced frame back to compute-writable
-    cmd_image_barrier(
-        device,
-        command_buffer,
-        image_barrier(
-            frame.framebuffer_image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::GENERAL,
-            vk::AccessFlags::TRANSFER_READ,
-            vk::AccessFlags::SHADER_WRITE,
-            1,
-        ),
-        vk::PipelineStageFlags::TRANSFER,
-        vk::PipelineStageFlags::COMPUTE_SHADER,
-    );
+    // path traced frame back to compute-writable (only if the blit ran)
+    if blitted {
+        cmd_image_barrier(
+            device,
+            command_buffer,
+            image_barrier(
+                frame.framebuffer_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::SHADER_WRITE,
+                1,
+            ),
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
+    }
 
     // swapchain image -> presentable
     let (present_src_stage, present_src_access) =

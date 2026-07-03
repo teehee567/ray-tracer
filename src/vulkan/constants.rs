@@ -1,11 +1,19 @@
 use vulkanalia::{Version, vk};
 
-pub const VALIDATION_ENABLED: bool = true;
 pub const VALIDATION_LAYER: vk::ExtensionName =
     vk::ExtensionName::from_bytes(b"VK_LAYER_KHRONOS_validation");
 
+/// Validation defaults to on in debug builds only; flip this to force it on/off.
+pub const VALIDATION_ENABLED: bool = cfg!(debug_assertions);
+
+/// Synchronization validation (only takes effect when validation is enabled).
 pub const VALIDATION_SYNC: bool = true;
+
+/// Best-practices validation (only takes effect when validation is enabled).
 pub const VALIDATION_BEST_PRACTICES: bool = true;
+
+/// Include INFO/VERBOSE severities in the debug messenger (per-call CPU cost).
+pub const VALIDATION_VERBOSE: bool = false;
 
 // mutually exclusive to printf
 // has gpu overhead, off for now

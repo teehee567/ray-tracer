@@ -16,6 +16,11 @@ pub struct Swapchain {
     pub image_views: Vec<vk::ImageView>,
     pub framebuffers: Vec<vk::Framebuffer>,
     pub render_pass: vk::RenderPass,
+    /// Variant with `loadOp = CLEAR` / `initialLayout = UNDEFINED`, used when
+    /// nothing was blitted into the swapchain image beforehand (heatmap mode).
+    /// Compatible with the same framebuffers (load ops don't affect
+    /// render-pass compatibility).
+    pub render_pass_clear: vk::RenderPass,
     required_usage: vk::ImageUsageFlags,
 }
 
@@ -37,7 +42,8 @@ impl Swapchain {
         }
 
         let format = get_surface_format(&support.formats).format;
-        let render_pass = create_render_pass(&ctx.device, format)?;
+        let render_pass = create_render_pass(&ctx.device, format, false)?;
+        let render_pass_clear = create_render_pass(&ctx.device, format, true)?;
 
         let mut swapchain = Self {
             swapchain: vk::SwapchainKHR::null(),
@@ -48,6 +54,7 @@ impl Swapchain {
             image_views: Vec::new(),
             framebuffers: Vec::new(),
             render_pass,
+            render_pass_clear,
             required_usage,
         };
         let size = window.inner_size();
@@ -68,6 +75,14 @@ impl Swapchain {
 
         let surface_format = get_surface_format(&support.formats);
         let present_mode = get_present_mode(&support.present_modes);
+        info!(
+            "Swapchain present modes: supported {:?}, chosen {:?}",
+            support.present_modes, present_mode
+        );
+        info!(
+            "Swapchain surface format: {:?} / {:?}",
+            surface_format.format, surface_format.color_space
+        );
         let extent = pick_extent(&support.capabilities, width, height);
         let format = self.format;
 
@@ -77,6 +92,12 @@ impl Swapchain {
         {
             image_count = support.capabilities.max_image_count;
         }
+        info!(
+            "Swapchain image count: {} (min {}, max {})",
+            image_count,
+            support.capabilities.min_image_count,
+            support.capabilities.max_image_count
+        );
 
         let indices = ctx.queue_indices;
         let mut queue_family_indices = vec![];
@@ -175,6 +196,7 @@ impl Swapchain {
     pub unsafe fn destroy(&mut self, device: &Device) {
         self.destroy_size_dependent(device);
         device.destroy_render_pass(self.render_pass, None);
+        device.destroy_render_pass(self.render_pass_clear, None);
     }
 }
 
@@ -189,11 +211,15 @@ fn get_surface_format(formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR 
         .unwrap_or_else(|| formats[0])
 }
 
+// chose present mode
+const PRESENT_MODE_PREFERENCE: &[vk::PresentModeKHR] =
+    &[vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX];
+
 fn get_present_mode(present_modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    present_modes
+    PRESENT_MODE_PREFERENCE
         .iter()
         .cloned()
-        .find(|m| *m == vk::PresentModeKHR::MAILBOX)
+        .find(|m| present_modes.contains(m))
         .unwrap_or(vk::PresentModeKHR::FIFO)
 }
 
@@ -215,17 +241,28 @@ fn pick_extent(capabilities: &vk::SurfaceCapabilitiesKHR, width: u32, height: u3
     }
 }
 
-unsafe fn create_render_pass(device: &Device, format: vk::Format) -> Result<vk::RenderPass> {
+unsafe fn create_render_pass(device: &Device, format: vk::Format, clear: bool) -> Result<vk::RenderPass> {
     // attachments
+
+    let (load_op, initial_layout) = if clear {
+        // the pass itself clears and transitions from UNDEFINED, so no
+        // pre-pass barrier or transfer clear is needed
+        (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+    } else {
+        (
+            vk::AttachmentLoadOp::LOAD,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )
+    };
 
     let color_attachment = vk::AttachmentDescription::builder()
         .format(format)
         .samples(vk::SampleCountFlags::_1)
-        .load_op(vk::AttachmentLoadOp::LOAD)
+        .load_op(load_op)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .initial_layout(initial_layout)
         .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
 
     // subpasses

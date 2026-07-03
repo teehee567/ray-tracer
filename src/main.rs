@@ -2,6 +2,7 @@
 // unsafe blocks (edition 2024 style) would add noise without clarity.
 #![allow(unsafe_op_in_unsafe_fn)]
 
+use std::time::{Duration, Instant};
 use std::{env, path};
 
 use anyhow::Result;
@@ -34,6 +35,9 @@ struct AppState {
     _shader_reloader: ShaderReloader,
     _scene_reloader: SceneReloader,
     minimized: bool,
+    /// When the next egui pass is due. Rendering runs on its own thread; the
+    /// main thread only wakes for input or this deadline.
+    next_repaint: Instant,
 }
 
 struct App {
@@ -96,6 +100,7 @@ impl App {
             _shader_reloader: shader_reloader,
             _scene_reloader: scene_reloader,
             minimized: false,
+            next_repaint: Instant::now(),
         })
     }
 }
@@ -110,16 +115,21 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
-        event_loop.set_control_flow(ControlFlow::Poll);
-    }
-
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = self.state.as_ref() {
-            if !state.minimized {
-                state.window.request_redraw();
-            }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if state.minimized {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
         }
+        if Instant::now() >= state.next_repaint {
+            state.window.request_redraw();
+            // RedrawRequested reschedules precisely; this only stops re-requests
+            // while the redraw is still queued.
+            state.next_repaint = Instant::now() + Duration::from_millis(100);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(state.next_repaint));
     }
 
     fn window_event(
@@ -132,12 +142,19 @@ impl ApplicationHandler for App {
             return;
         };
 
-        state.gui.handle_event(&state.window, &event);
+        let egui_repaint = state.gui.handle_event(&state.window, &event);
 
         match event {
             WindowEvent::RedrawRequested => {
-                state.gui.run_frame(&state.window);
-                state.render_controller.present();
+                let outcome = state.gui.run_frame(&state.window);
+                // Held camera keys produce no window events, so poll at ~250 Hz
+                // while the pose is changing. 100 ms cap keeps the perf panel live.
+                let delay = if outcome.camera_active {
+                    Duration::from_millis(4)
+                } else {
+                    outcome.repaint_delay.min(Duration::from_millis(100))
+                };
+                state.next_repaint = Instant::now() + delay;
             }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
@@ -155,7 +172,11 @@ impl ApplicationHandler for App {
                 state.render_controller.shutdown();
                 event_loop.exit();
             }
-            _ => {}
+            _ => {
+                if egui_repaint {
+                    state.window.request_redraw();
+                }
+            }
         }
     }
 }

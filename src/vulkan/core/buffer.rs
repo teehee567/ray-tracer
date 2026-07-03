@@ -5,11 +5,31 @@ use vulkanalia::prelude::v1_0::*;
 
 use super::context::VulkanContext;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Buffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub size: vk::DeviceSize,
+    /// Persistent mapping for HOST_VISIBLE buffers (null otherwise); avoids
+    /// map/unmap on every write.
+    mapped: *mut c_void,
+}
+
+// SAFETY: `mapped` points into HOST_VISIBLE|HOST_COHERENT memory owned by this
+// buffer; writes are externally synchronized (a slot's buffer is only written
+// once its frame fence has signaled).
+unsafe impl Send for Buffer {}
+unsafe impl Sync for Buffer {}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 0,
+            mapped: ptr::null_mut(),
+        }
+    }
 }
 
 pub struct BufferOpts {
@@ -49,10 +69,18 @@ impl Buffer {
         let memory = ctx.device.allocate_memory(&memory_info, None)?;
         ctx.device.bind_buffer_memory(buffer, memory, 0)?;
 
+        let mapped = if properties.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            ctx.device
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
+        } else {
+            ptr::null_mut()
+        };
+
         Ok(Self {
             buffer,
             memory,
             size,
+            mapped,
         })
     }
 
@@ -85,6 +113,10 @@ impl Buffer {
     where
         F: FnOnce(*mut c_void),
     {
+        if !self.mapped.is_null() {
+            f(self.mapped);
+            return Ok(());
+        }
         let mapped = device.map_memory(self.memory, 0, size, vk::MemoryMapFlags::empty())?;
         f(mapped);
         device.unmap_memory(self.memory);
@@ -120,6 +152,10 @@ impl Buffer {
             self.buffer = vk::Buffer::null();
         }
         if self.memory != vk::DeviceMemory::null() {
+            if !self.mapped.is_null() {
+                device.unmap_memory(self.memory);
+                self.mapped = ptr::null_mut();
+            }
             device.free_memory(self.memory, None);
             self.memory = vk::DeviceMemory::null();
         }

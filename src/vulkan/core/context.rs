@@ -69,7 +69,7 @@ impl VulkanContext {
         self.device.destroy_device(None);
         self.instance.destroy_surface_khr(self.surface, None);
 
-        if VALIDATION_ENABLED {
+        if self.messenger != vk::DebugUtilsMessengerEXT::null() {
             self.instance
                 .destroy_debug_utils_messenger_ext(self.messenger, None);
         }
@@ -164,18 +164,26 @@ unsafe fn create_instance(
         .map(|l| l.layer_name)
         .collect::<HashSet<_>>();
 
-    if VALIDATION_ENABLED && !available_layers.contains(&VALIDATION_LAYER) {
-        return Err(anyhow!("Validation layer requested but not supported."));
+    let mut validation = VALIDATION_ENABLED;
+    if validation && !available_layers.contains(&VALIDATION_LAYER) {
+        warn!("Validation layer not available; continuing without validation.");
+        validation = false;
     }
+    info!(
+        "Vulkan validation: {} (sync: {}, best practices: {})",
+        validation,
+        validation && VALIDATION_SYNC,
+        validation && VALIDATION_BEST_PRACTICES,
+    );
 
-    let layers = if VALIDATION_ENABLED {
+    let layers = if validation {
         vec![VALIDATION_LAYER.as_ptr()]
     } else {
         Vec::new()
     };
 
     let mut validation_enables: Vec<*const u8> = Vec::new();
-    if VALIDATION_ENABLED {
+    if validation {
         if VALIDATION_SYNC {
             validation_enables.push(
                 c"VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
@@ -232,7 +240,7 @@ unsafe fn create_instance(
         vk::InstanceCreateFlags::empty()
     };
 
-    if VALIDATION_ENABLED {
+    if validation {
         extensions.push(vk::EXT_DEBUG_UTILS_EXTENSION.name.as_ptr());
         if !validation_enables.is_empty() {
             extensions.push(vk::EXT_LAYER_SETTINGS_EXTENSION.name.as_ptr());
@@ -247,8 +255,14 @@ unsafe fn create_instance(
         .enabled_extension_names(&extensions)
         .flags(flags);
 
+    // INFO/VERBOSE callbacks have per-call CPU cost; RT_VALIDATION_VERBOSE restores them.
+    let severity = if crate::vulkan::constants::VALIDATION_VERBOSE {
+        vk::DebugUtilsMessageSeverityFlagsEXT::all()
+    } else {
+        vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+    };
     let mut debug_info = vk::DebugUtilsMessengerCreateInfoEXT::builder()
-        .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::all())
+        .message_severity(severity)
         .message_type(
             vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
                 | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
@@ -264,7 +278,7 @@ unsafe fn create_instance(
     let mut layer_settings_info =
         vk::LayerSettingsCreateInfoEXT::builder().settings(&validation_settings);
 
-    if VALIDATION_ENABLED {
+    if validation {
         info = info.push_next(&mut debug_info);
         if !validation_enables.is_empty() {
             info = info.push_next(&mut layer_settings_info);
@@ -275,7 +289,7 @@ unsafe fn create_instance(
 
     // messenger
 
-    let messenger = if VALIDATION_ENABLED {
+    let messenger = if validation {
         instance.create_debug_utils_messenger_ext(&debug_info, None)?
     } else {
         vk::DebugUtilsMessengerEXT::null()

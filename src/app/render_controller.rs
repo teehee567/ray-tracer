@@ -13,6 +13,10 @@ use crate::gui::{self, PushGui};
 use crate::scene::Scene;
 use crate::vulkan::{OFFSCREEN_FRAME_COUNT, VulkanRenderer};
 
+/// Optional cap on the self-driven present loop (frames per second). `None`
+/// leaves it uncapped so throughput is bounded only by present-mode/vsync.
+const MAX_PRESENT_FPS: Option<f64> = None;
+
 pub struct RenderController {
     command_tx: Sender<RenderCommand>,
     gui_data_rx: Receiver<PushGui>,
@@ -60,10 +64,6 @@ impl RenderController {
             .try_send(RenderCommand::Resize { width, height });
     }
 
-    pub fn present(&self) -> bool {
-        self.command_tx.try_send(RenderCommand::Present).is_ok()
-    }
-
     pub fn shutdown(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = self.command_tx.send(RenderCommand::Shutdown);
@@ -90,7 +90,6 @@ pub enum RenderCommand {
         width: u32,
         height: u32,
     },
-    Present,
     Shutdown,
     ReloadShader(ShaderBlob),
     ReloadScene(Box<Scene>),
@@ -134,9 +133,22 @@ fn render_loop(
     // push sample count / paused state on change
     let mut last_status: Option<(u32, bool)> = None;
 
-    while running {
-        let mut present_requested = false;
+    // Phase 0 measurement: render-thread present statistics, logged at 1 Hz.
+    // Distinguishes "main thread never asked" from "present fence still busy".
+    let mut stats_start = Instant::now();
+    let mut stat_iterations: u64 = 0;
+    let mut stat_presents: u64 = 0;
+    let mut stat_dispatches: u64 = 0;
+    let mut stat_skip_no_request: u64 = 0;
+    let mut stat_skip_fence_busy: u64 = 0;
 
+    // pacing
+    let min_present_interval = MAX_PRESENT_FPS
+        .filter(|fps| *fps > 0.0)
+        .map(|fps| Duration::from_secs_f64(1.0 / fps));
+    let mut last_present_at = Instant::now();
+
+    while running {
         loop {
             match command_rx.try_recv() {
                 Ok(command) => match command {
@@ -146,7 +158,6 @@ fn render_loop(
                         pending_resize = Some((width, height));
                         last_resize_at = Some(Instant::now());
                     }
-                    RenderCommand::Present => present_requested = true,
                     RenderCommand::Shutdown => {
                         running = false;
                         break;
@@ -265,7 +276,25 @@ fn render_loop(
             }
         };
 
-        if present_requested && present_ready {
+        // Present whenever the previous present finished and there is new
+        // content: a fresh compute frame, a new GUI frame, or backend commands
+        // (e.g. heatmap params) that only take effect during a present.
+        let has_new_content = !ready.is_empty()
+            || !pending_backend_commands.is_empty()
+            || gui_shared.read().map(|s| s.has_pending()).unwrap_or(false);
+        let pace_ok = match min_present_interval {
+            Some(interval) => last_present_at.elapsed() >= interval,
+            None => true,
+        };
+
+        stat_iterations += 1;
+        match (has_new_content, present_ready) {
+            (true, false) => stat_skip_fence_busy += 1,
+            (false, _) => stat_skip_no_request += 1,
+            _ => {}
+        }
+
+        if has_new_content && present_ready && pace_ok {
             // Pick the frame to present BEFORE taking the GUI frame: a taken
             // GUI frame that never reaches present_frame loses its texture
             // deltas (the font atlas is only ever uploaded once), so when
@@ -296,6 +325,8 @@ fn render_loop(
                         }
                     }
                     Ok(()) => {
+                        stat_presents += 1;
+                        last_present_at = Instant::now();
                         pending_backend_commands.clear();
                         if is_new {
                             if let Some(previous) = current_frame.replace(frame_index) {
@@ -310,7 +341,10 @@ fn render_loop(
         if !(minimized || user_paused) {
             if let Some(index) = available.pop_front() {
                 match unsafe { renderer.dispatch_compute(index) } {
-                    Ok(()) => in_flight.push(index),
+                    Ok(()) => {
+                        stat_dispatches += 1;
+                        in_flight.push(index);
+                    }
                     Err(err) => {
                         error!("dispatch error: {err:?}");
                         available.push_front(index);
@@ -323,7 +357,26 @@ fn render_loop(
         }
 
         if available.is_empty() {
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_micros(500));
+        }
+
+        let stats_elapsed = stats_start.elapsed().as_secs_f64();
+        if stats_elapsed >= 1.0 {
+            log::info!(
+                "render thread: {:.0} presents/s, {:.0} dispatches/s, {:.0} iters/s \
+                 (skipped: {:.0}/s idle, {:.0}/s fence-busy)",
+                stat_presents as f64 / stats_elapsed,
+                stat_dispatches as f64 / stats_elapsed,
+                stat_iterations as f64 / stats_elapsed,
+                stat_skip_no_request as f64 / stats_elapsed,
+                stat_skip_fence_busy as f64 / stats_elapsed,
+            );
+            stats_start = Instant::now();
+            stat_iterations = 0;
+            stat_presents = 0;
+            stat_dispatches = 0;
+            stat_skip_no_request = 0;
+            stat_skip_fence_busy = 0;
         }
     }
 
