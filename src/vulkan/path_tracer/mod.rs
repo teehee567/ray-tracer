@@ -147,7 +147,7 @@ impl PathTracer {
         let (pipeline_layout, pipeline) = create_compute_pipeline(
             &ctx.device,
             descriptor_set_layout,
-            include_bytes!("../../shaders/main.comp.spv"),
+            include_bytes!("../../shaders/out/main.comp.spv"),
         )?;
         let descriptor_pool =
             descriptors::create_pool(&ctx.device, framebuffer_images.len(), textures.len())?;

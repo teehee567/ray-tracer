@@ -113,7 +113,7 @@ impl Compositor {
         let (reduce_layout, reduce_pipeline) = create_compute_pipeline(
             device,
             reduce_set_layout,
-            include_bytes!("../../shaders/compositor_reduce.comp.spv"),
+            include_bytes!("../../shaders/out/compositor_reduce.comp.spv"),
         )?;
 
         let compositer = Self {
@@ -273,9 +273,9 @@ impl Compositor {
         render_pass: vk::RenderPass,
     ) -> Result<vk::Pipeline> {
         let vert =
-            create_shader_module(device, include_bytes!("../../shaders/compositor.vert.spv"))?;
+            create_shader_module(device, include_bytes!("../../shaders/out/compositor.vert.spv"))?;
         let frag =
-            create_shader_module(device, include_bytes!("../../shaders/compositor.frag.spv"))?;
+            create_shader_module(device, include_bytes!("../../shaders/out/compositor.frag.spv"))?;
 
         let shaders = [
             vk::PipelineShaderStageCreateInfo::builder()

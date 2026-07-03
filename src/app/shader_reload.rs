@@ -1,9 +1,9 @@
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::{fmt, fs};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
@@ -28,10 +28,11 @@ pub enum ReloadRequest {
     FileChanged,
 }
 
-/// Hot reload for the path tracer compute shader: watches `src/shaders`,
-/// recompiles `main.comp` with glslc off-thread, hands successful builds to
-/// the render thread and compile errors to the GUI. The embedded SPIR-V from
-/// build time remains the startup pipeline; this only swaps it afterwards.
+/// Hot reload for the path tracer compute shader: watches `src/shaders`, runs
+/// the project's full shader build off-thread, then hands the newly generated
+/// `out/main.comp.spv` to the render thread. Compile errors go to the GUI. The
+/// embedded SPIR-V from build time remains the startup pipeline; this only
+/// swaps it afterwards.
 pub struct ShaderReloader {
     request_tx: Sender<ReloadRequest>,
     // Kept alive for the lifetime of the app; dropping stops the watcher.
@@ -86,12 +87,11 @@ fn start_watcher(
         Duration::from_millis(300),
         move |result: DebounceEventResult| {
             let Ok(events) = result else { return };
-            // GLSL sources only; ignores the .spv files build.rs drops
-            // into the same directory.
+            // GLSL sources only; ignores the generated .spv files in `out`.
             let relevant = events.iter().any(|event| {
                 matches!(
                     event.path.extension().and_then(|ext| ext.to_str()),
-                    Some("comp" | "glsl")
+                    Some("comp" | "vert" | "frag" | "glsl")
                 )
             });
             if relevant {
@@ -135,8 +135,8 @@ fn reload_worker(
             continue;
         };
 
-        log::info!("recompiling main.comp ({request:?})");
-        match compile_main_comp(dir) {
+        log::info!("recompiling all shaders ({request:?})");
+        match compile_all_shaders(dir) {
             Ok(spv) => {
                 let _ = command_tx.send(RenderCommand::ReloadShader(ShaderBlob(Arc::new(spv))));
             }
@@ -148,34 +148,47 @@ fn reload_worker(
     }
 }
 
-fn compile_main_comp(shader_dir: &Path) -> Result<Vec<u8>, String> {
-    let glslc = std::env::var_os("VULKAN_SDK")
-        .map(|sdk| PathBuf::from(sdk).join("bin/glslc"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("glslc"));
+fn compile_all_shaders(shader_dir: &Path) -> Result<Vec<u8>, String> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 
-    let out_path =
-        std::env::temp_dir().join(format!("raytracer-main-{}.comp.spv", std::process::id()));
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command
+            .arg("/C")
+            .arg(shader_dir.join("compile_shaders.bat"));
+        command
+    };
 
-    let output = Command::new(&glslc)
-        .arg(shader_dir.join("main.comp"))
-        .arg("-o")
-        .arg(&out_path)
+    #[cfg(not(target_os = "windows"))]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.arg(shader_dir.join("compile_shaders.sh"));
+        command
+    };
+
+    let output = command
+        .current_dir(manifest_dir)
         .output()
-        .map_err(|err| format!("failed to run {}: {err}", glslc.display()))?;
+        .map_err(|err| format!("failed to run shader compile script: {err}"))?;
 
     if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{stdout}{stderr}"));
     }
 
-    let spv = std::fs::read(&out_path)
+    let out_path = shader_dir.join("out/main.comp.spv");
+    let spv = fs::read(&out_path)
         .map_err(|err| format!("failed to read {}: {err}", out_path.display()))?;
-    let _ = std::fs::remove_file(&out_path);
 
     // guard before the bytes ever reach vkCreateShaderModule
     let valid = spv.len() >= 4 && spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes();
     if !valid {
-        return Err("glslc produced invalid SPIR-V output".into());
+        return Err(format!(
+            "shader build produced invalid SPIR-V at {}",
+            out_path.display()
+        ));
     }
     Ok(spv)
 }

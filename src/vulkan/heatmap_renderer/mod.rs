@@ -428,8 +428,8 @@ impl HeatmapRenderer {
         layout: vk::PipelineLayout,
         render_pass: vk::RenderPass,
     ) -> Result<vk::Pipeline> {
-        let vert = create_shader_module(device, include_bytes!("../../shaders/heatmap.vert.spv"))?;
-        let frag = create_shader_module(device, include_bytes!("../../shaders/heatmap.frag.spv"))?;
+        let vert = create_shader_module(device, include_bytes!("../../shaders/out/heatmap.vert.spv"))?;
+        let frag = create_shader_module(device, include_bytes!("../../shaders/out/heatmap.frag.spv"))?;
 
         let shaders = [
             vk::PipelineShaderStageCreateInfo::builder()

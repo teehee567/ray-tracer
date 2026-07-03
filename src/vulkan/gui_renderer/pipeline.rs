@@ -72,8 +72,8 @@ pub(super) unsafe fn create_gui_pipeline(
     layout: vk::PipelineLayout,
     render_pass: vk::RenderPass,
 ) -> Result<vk::Pipeline> {
-    let vert = create_shader_module(device, include_bytes!("../../shaders/gui.vert.spv"))?;
-    let frag = create_shader_module(device, include_bytes!("../../shaders/gui.frag.spv"))?;
+    let vert = create_shader_module(device, include_bytes!("../../shaders/out/gui.vert.spv"))?;
+    let frag = create_shader_module(device, include_bytes!("../../shaders/out/gui.frag.spv"))?;
 
     let shaders = [
         vk::PipelineShaderStageCreateInfo::builder()

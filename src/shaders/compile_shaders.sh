@@ -11,13 +11,16 @@ echo "$VULKAN_SDK"
 
 # Set GLSLC path (note: on macOS, the executable is typically named "glslc" without the .exe extension)
 GLSLC_PATH="$VULKAN_SDK/bin/glslc"
+OUTPUT_DIR="./src/shaders/out"
+
+mkdir -p "$OUTPUT_DIR"
 
 # Compile the shaders
-"$GLSLC_PATH" ./src/shaders/main.comp -o ./src/shaders/main.comp.spv
-"$GLSLC_PATH" ./src/shaders/gui.vert -o ./src/shaders/gui.vert.spv
-"$GLSLC_PATH" ./src/shaders/gui.frag -o ./src/shaders/gui.frag.spv
-"$GLSLC_PATH" ./src/shaders/heatmap.vert -o ./src/shaders/heatmap.vert.spv
-"$GLSLC_PATH" ./src/shaders/heatmap.frag -o ./src/shaders/heatmap.frag.spv
-"$GLSLC_PATH" ./src/shaders/compositor.vert -o ./src/shaders/compositor.vert.spv
-"$GLSLC_PATH" ./src/shaders/compositor.frag -o ./src/shaders/compositor.frag.spv
-"$GLSLC_PATH" ./src/shaders/compositor_reduce.comp -o ./src/shaders/compositor_reduce.comp.spv
+"$GLSLC_PATH" ./src/shaders/main.comp -o "$OUTPUT_DIR/main.comp.spv"
+"$GLSLC_PATH" ./src/shaders/gui.vert -o "$OUTPUT_DIR/gui.vert.spv"
+"$GLSLC_PATH" ./src/shaders/gui.frag -o "$OUTPUT_DIR/gui.frag.spv"
+"$GLSLC_PATH" ./src/shaders/heatmap.vert -o "$OUTPUT_DIR/heatmap.vert.spv"
+"$GLSLC_PATH" ./src/shaders/heatmap.frag -o "$OUTPUT_DIR/heatmap.frag.spv"
+"$GLSLC_PATH" ./src/shaders/compositor.vert -o "$OUTPUT_DIR/compositor.vert.spv"
+"$GLSLC_PATH" ./src/shaders/compositor.frag -o "$OUTPUT_DIR/compositor.frag.spv"
+"$GLSLC_PATH" ./src/shaders/compositor_reduce.comp -o "$OUTPUT_DIR/compositor_reduce.comp.spv"
