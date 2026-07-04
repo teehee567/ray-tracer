@@ -214,7 +214,7 @@ impl PathTracer {
             &ImageDesc {
                 width,
                 height,
-                format: vk::Format::R8G8B8A8_UNORM,
+                format: vk::Format::R32G32B32A32_SFLOAT,
                 usage: vk::ImageUsageFlags::SAMPLED
                     | vk::ImageUsageFlags::STORAGE
                     | vk::ImageUsageFlags::TRANSFER_SRC,
