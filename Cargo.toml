@@ -26,17 +26,17 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 smallvec = "1.15.2"
+spirq = "1.2.2"
 thiserror = "2"
 tobj = { version = "4", features = ["log"] }
 vulkanalia = { version = "0.35", features = ["libloading", "provisional", "window"] }
 winit = "0.30"
 
 [profile.release]
-debug = 2 # keep symbols for Instruments profiling
+debug = 2
 lto = "thin"
 codegen-units = 1
 
-# keep debug builds (with validation on) usable: optimize dependencies only
 [profile.dev.package."*"]
 opt-level = 2
 

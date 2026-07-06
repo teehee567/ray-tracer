@@ -4,6 +4,7 @@ pub mod context;
 pub mod descriptors;
 pub mod image;
 pub mod pipeline;
+pub mod reflect;
 pub mod sampler;
 pub mod swapchain;
 pub mod sync;
