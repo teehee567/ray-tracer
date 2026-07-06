@@ -6,9 +6,10 @@
 - [x] move mouse around
 - [x] shader hot reload + scene/material reload
 
-- [ ] hdr float accumulator, use r32g32b32a32 for accumulator
-- [ ] spirv reflection for descriptor layout
+- [x] hdr float accumulator, use r32g32b32a32 for accumulator
+- [x] spirv reflection for descriptor layout
 
+- [ ] switch to slang
 - [ ] material inspector
 - [ ] debug channel for albedo and roughness/metallic and stuff so i can finaly fix bsdf
 - [ ] pixel path probe

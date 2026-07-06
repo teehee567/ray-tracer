@@ -15,19 +15,20 @@ use crate::vulkan::core::image::{
     Image, ImageDesc, TextureDesc, cmd_transition_image_layout, create_texture,
 };
 use crate::vulkan::core::pipeline::create_compute_pipeline;
+use crate::vulkan::core::reflect::{ReflectedBinding, reflect_descriptor_bindings};
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
 
-/// The compute-based path tracer: pipeline, descriptors and all GPU
-/// resources it reads (scene buffers, textures, skybox) and writes
-/// (accumulator, per-frame offscreen targets).
+const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/main.comp.spv");
+
 pub struct PathTracer {
     pub pipeline: vk::Pipeline,
     pub pipeline_layout: vk::PipelineLayout,
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub descriptor_pool: vk::DescriptorPool,
     pub descriptor_sets: Vec<vk::DescriptorSet>,
-    /// One per offscreen slot: a slot's UBO is only written when its frame
-    /// fence has signaled, so host writes never race in-flight dispatches.
+    // hot reloads must preserve the reflected bindings
+    binding_signature: Vec<ReflectedBinding>,
+    // each buffer is written after its frame fence signals
     pub uniform_buffers: Vec<Buffer>,
     pub ssbo: Buffer,
     pub accumulator: Image,
@@ -40,12 +41,16 @@ pub struct PathTracer {
 }
 
 impl PathTracer {
-    /// Swap in a newly compiled compute shader. Descriptor layout/sets are
-    /// untouched (the shader's binding interface is fixed), so only the
-    /// pipeline and its layout are recreated — create-before-destroy, so a
-    /// failed build leaves the old pipeline running. Caller must ensure the
-    /// device is idle.
+    // device must be idle
     pub unsafe fn rebuild_pipeline(&mut self, device: &Device, shader_spv: &[u8]) -> Result<()> {
+        let reflected = reflect_descriptor_bindings(shader_spv, vk::ShaderStageFlags::COMPUTE)?;
+        if reflected != self.binding_signature {
+            anyhow::bail!(
+                "shader binding interface changed; keeping current pipeline.\n  reloaded: {reflected:?}\n  expected: {:?}",
+                self.binding_signature
+            );
+        }
+
         let (pipeline_layout, pipeline) =
             create_compute_pipeline(device, self.descriptor_set_layout, shader_spv)?;
         device.destroy_pipeline(self.pipeline, None);
@@ -61,11 +66,9 @@ impl PathTracer {
         format: vk::Format,
         extent: vk::Extent2D,
     ) -> Result<Self> {
-        // make offscreen render targets
         let (framebuffer_images, accumulator) =
             Self::create_targets(ctx, extent.width, extent.height, format)?;
 
-        // scene buffers
         let uniform_buffers = (0..OFFSCREEN_FRAME_COUNT)
             .map(|_| {
                 Buffer::new_host(
@@ -77,14 +80,13 @@ impl PathTracer {
             .collect::<Result<Vec<_>>>()?;
 
         let scene_sizes = buffer_sizes(scene);
-        // pad so the dummy descriptor ranges bound for empty regions
+        // reserve a valid range for empty ssbo regions
         let ssbo = Buffer::new_host(
             ctx,
             scene_sizes.iter().sum::<u64>() + 4,
             vk::BufferUsageFlags::STORAGE_BUFFER,
         )?;
 
-        // scene textures + skybox
         let texture_sampler = create_sampler(
             &ctx.device,
             &SamplerDesc {
@@ -142,15 +144,18 @@ impl PathTracer {
             },
         )?;
 
-        // pipeline + descriptors
-        let descriptor_set_layout = descriptors::create_layout(&ctx.device, textures.len())?;
-        let (pipeline_layout, pipeline) = create_compute_pipeline(
+        let binding_signature =
+            reflect_descriptor_bindings(PATH_TRACER_SPV, vk::ShaderStageFlags::COMPUTE)?;
+        let descriptor_set_layout =
+            descriptors::create_layout(&ctx.device, &binding_signature, textures.len())?;
+        let (pipeline_layout, pipeline) =
+            create_compute_pipeline(&ctx.device, descriptor_set_layout, PATH_TRACER_SPV)?;
+        let descriptor_pool = descriptors::create_pool(
             &ctx.device,
-            descriptor_set_layout,
-            include_bytes!("../../shaders/out/main.comp.spv"),
+            &binding_signature,
+            framebuffer_images.len(),
+            textures.len(),
         )?;
-        let descriptor_pool =
-            descriptors::create_pool(&ctx.device, framebuffer_images.len(), textures.len())?;
         let descriptor_sets = descriptors::create_sets(
             &ctx.device,
             descriptor_set_layout,
@@ -174,6 +179,7 @@ impl PathTracer {
             descriptor_set_layout,
             descriptor_pool,
             descriptor_sets,
+            binding_signature,
             uniform_buffers,
             ssbo,
             accumulator,
@@ -186,7 +192,6 @@ impl PathTracer {
         })
     }
 
-    /// make render target images
     unsafe fn create_targets(
         ctx: &VulkanContext,
         width: u32,
@@ -242,7 +247,6 @@ impl PathTracer {
         Ok((framebuffer_images, accumulator))
     }
 
-    /// resize render target images
     pub unsafe fn handle_resize(
         &mut self,
         ctx: &VulkanContext,
@@ -273,7 +277,6 @@ impl PathTracer {
         Ok(())
     }
 
-    /// current render target size
     pub fn render_size(&self) -> UVec2 {
         UVec2::new(self.accumulator.width, self.accumulator.height)
     }
@@ -306,7 +309,6 @@ impl PathTracer {
 
         device.begin_command_buffer(command_buffer, &info)?;
 
-        // for timing how long frame stays on gpu
         let first_query = frame_index as u32 * 2;
         device.cmd_reset_query_pool(command_buffer, query_pool, first_query, 2);
         device.cmd_write_timestamp(
@@ -317,10 +319,7 @@ impl PathTracer {
         );
 
         if path_trace && render_extent.x > 0 && render_extent.y > 0 {
-            // Order this dispatch after earlier ones queue-wide: dispatches from
-            // separate submissions may overlap on the GPU, and they read-modify-
-            // write the same accumulator pixels. This also guarantees a frame-0
-            // (reset) dispatch overwrites anything stale still in flight.
+            // serialize accumulator access across submissions
             let accumulate_barrier = vk::MemoryBarrier::builder()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
@@ -353,7 +352,6 @@ impl PathTracer {
             device.cmd_dispatch(command_buffer, groups_x.max(1), groups_y.max(1), 1);
         }
 
-        // end time
         device.cmd_write_timestamp(
             command_buffer,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,

@@ -5,62 +5,41 @@ use vulkanalia::prelude::v1_0::*;
 use crate::types::CameraBufferObject;
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::descriptors::{
-    allocate_descriptor_sets, binding, buffer_info, buffer_write, create_descriptor_pool,
-    create_descriptor_set_layout, image_info, image_write, pool_size,
+    allocate_descriptor_sets, buffer_info, buffer_write, create_descriptor_pool,
+    create_descriptor_set_layout, image_info, image_write,
 };
 use crate::vulkan::core::image::Image;
+use crate::vulkan::core::reflect::{ReflectedBinding, layout_bindings_for_set, pool_sizes};
 
-// 11 bindings for path tracer compute shader
+const TEXTURES_BINDING: u32 = 6;
+
 pub(super) unsafe fn create_layout(
     device: &Device,
+    reflected: &[ReflectedBinding],
     texture_count: usize,
 ) -> Result<vk::DescriptorSetLayout> {
-    let stage = vk::ShaderStageFlags::COMPUTE;
-    let bindings = [
-        binding(0, vk::DescriptorType::UNIFORM_BUFFER, 1, stage), // camera ubo
-        binding(1, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // bvh
-        binding(2, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // materials
-        binding(3, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // triangles
-        binding(4, vk::DescriptorType::STORAGE_IMAGE, 1, stage),  // accumulator
-        binding(5, vk::DescriptorType::STORAGE_IMAGE, 1, stage),  // framebuffer target
-        binding(
-            6,
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            texture_count as u32,
-            stage,
-        ), // textures
-        binding(7, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1, stage), // skybox
-        binding(8, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // lights
-        binding(9, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // emissive triangles
-        binding(10, vk::DescriptorType::STORAGE_BUFFER, 1, stage), // cdf
-    ];
+    let bindings =
+        layout_bindings_for_set(reflected, 0, &[(TEXTURES_BINDING, texture_count as u32)])?;
     create_descriptor_set_layout(device, &bindings)
 }
 
 pub(super) unsafe fn create_pool(
     device: &Device,
+    reflected: &[ReflectedBinding],
     set_count: usize,
     texture_count: usize,
 ) -> Result<vk::DescriptorPool> {
-    let max_sets = set_count as u32;
-    let pool_sizes = [
-        pool_size(vk::DescriptorType::UNIFORM_BUFFER, max_sets),
-        pool_size(vk::DescriptorType::STORAGE_BUFFER, 6 * max_sets),
-        pool_size(vk::DescriptorType::STORAGE_IMAGE, 2 * max_sets),
-        pool_size(
-            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            max_sets * (texture_count as u32 + 1),
-        ),
-    ];
+    let bindings =
+        layout_bindings_for_set(reflected, 0, &[(TEXTURES_BINDING, texture_count as u32)])?;
+    let sizes = pool_sizes(&bindings, set_count as u32);
     create_descriptor_pool(
         device,
-        &pool_sizes,
-        max_sets,
+        &sizes,
+        set_count as u32,
         vk::DescriptorPoolCreateFlags::empty(),
     )
 }
 
-/// Everything the path tracer descriptor sets bind to.
 pub(super) struct SceneBindings<'a> {
     pub framebuffer_images: &'a [Image],
     pub uniform_buffers: &'a [Buffer],
@@ -82,8 +61,7 @@ pub(super) unsafe fn create_sets(
     let sets = allocate_descriptor_sets(device, pool, layout, bindings.framebuffer_images.len())?;
     info!("Allocated Descriptor sets len {}", sets.len());
 
-    // ssbo regions for bindings 1, 2, 3, 8, 9, 10 (bvh, materials,
-    // triangles, lights, emissive triangles, cdf), packed contiguously
+    // ssbo order matches bindings 1 2 3 8 9 10
     let mut ssbo_infos = [vk::DescriptorBufferInfo::default(); 6];
     let mut offset = 0;
     for (info, &size) in ssbo_infos.iter_mut().zip(bindings.scene_sizes) {
@@ -155,7 +133,6 @@ pub(super) unsafe fn create_sets(
     Ok(sets)
 }
 
-/// rebind resized target images
 pub(super) unsafe fn update_target_bindings(
     device: &Device,
     sets: &[vk::DescriptorSet],
