@@ -8,7 +8,7 @@ use crate::{
 use super::Scene;
 
 use anyhow::Result;
-use glam::{Mat4, UVec2, Vec2, Vec3};
+use glam::{UVec2, Vec2, Vec3, camera::rh::view};
 use serde_json::Value;
 
 fn parse_rgb(hex: &str) -> Vec3 {
@@ -299,7 +299,7 @@ impl Scene {
         };
         let resolution = UVec2::new(1920, 1080);
 
-        ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+        ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
         let ratio = resolution[0] as f32 / resolution[1] as f32;
         let (u, v) = if ratio > 1.0 {

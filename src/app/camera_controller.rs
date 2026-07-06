@@ -1,4 +1,6 @@
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use std::f32::consts;
+
+use glam::{Mat3, Mat4, Vec2, Vec3, camera::rh::view};
 
 use crate::types::CameraBufferObject;
 
@@ -24,7 +26,7 @@ pub struct CameraController {
 
 const MIN_SPEED: f32 = 0.005;
 const MAX_SPEED: f32 = 10.0;
-const PITCH_LIMIT: f32 = 89.0 * std::f32::consts::PI / 180.0;
+const PITCH_LIMIT: f32 = 89.0 * consts::PI / 180.0;
 
 impl CameraController {
     pub fn from_camera(camera: &CameraBufferObject) -> Self {
@@ -49,7 +51,7 @@ impl CameraController {
     }
 
     fn rotation(&self) -> Mat4 {
-        Mat4::look_at_rh(self.position, self.position + self.forward(), Vec3::Y).transpose()
+        view::look_at_mat4(self.position, self.position + self.forward(), Vec3::Y).transpose()
     }
 
     pub fn update(&mut self, input: CameraInput, dt: f32) -> Option<(Vec3, Mat4)> {

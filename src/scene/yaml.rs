@@ -8,7 +8,7 @@ use crate::{
 use super::Scene;
 
 use anyhow::{Result, anyhow, bail};
-use glam::{Mat4, UVec2, Vec2, Vec3};
+use glam::{UVec2, Vec2, Vec3, camera::rh::view};
 use serde_yaml::Value;
 
 impl Scene {
@@ -54,7 +54,7 @@ impl Scene {
         };
 
         ubo.rotation =
-            AMat4(Mat4::look_at_rh(ubo.location.0, Vec3::from(look_at), Vec3::Y).transpose());
+            AMat4(view::look_at_mat4(ubo.location.0, Vec3::from(look_at), Vec3::Y).transpose());
 
         let ratio = resolution[0] as f32 / resolution[1] as f32;
         let (u, v) = if ratio > 1.0 {

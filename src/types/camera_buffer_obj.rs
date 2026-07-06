@@ -1,6 +1,6 @@
 use std::fmt;
 
-use glam::{Mat4, UVec2, Vec2, Vec3};
+use glam::{Mat4, UVec2, Vec2, Vec3, camera::rh::view};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -155,7 +155,7 @@ impl<'de> Deserialize<'de> for CameraBufferObject {
                 let focus_distance = focus_distance.unwrap_or(1.0);
                 let aperture_radius = aperture_radius.unwrap_or(0.0);
 
-                let rotation = Mat4::look_at_rh(location, look_at, Vec3::Y).transpose();
+                let rotation = view::look_at_mat4(location, look_at, Vec3::Y).transpose();
 
                 Ok(CameraBufferObject {
                     resolution: AUVec2(resolution),

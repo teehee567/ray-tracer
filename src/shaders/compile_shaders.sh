@@ -24,3 +24,11 @@ mkdir -p "$OUTPUT_DIR"
 "$GLSLC_PATH" ./src/shaders/compositor.vert -o "$OUTPUT_DIR/compositor.vert.spv"
 "$GLSLC_PATH" ./src/shaders/compositor.frag -o "$OUTPUT_DIR/compositor.frag.spv"
 "$GLSLC_PATH" ./src/shaders/compositor_reduce.comp -o "$OUTPUT_DIR/compositor_reduce.comp.spv"
+
+# Slang path tracer (BIGPLAN Phase 0). SLANGC env var overrides the SDK copy.
+# -matrix-layout-column-major is mandatory: glam is column-major and without
+# it camera.rotation silently transposes.
+SLANGC="${SLANGC:-$VULKAN_SDK/bin/slangc}"
+"$SLANGC" ./src/shaders/pt/kernels/mega.slang -target spirv -profile spirv_1_5 -O2 \
+    -matrix-layout-column-major -I ./src/shaders/pt/modules \
+    -entry main -stage compute -o "$OUTPUT_DIR/pt_mega.spv"

@@ -39,7 +39,7 @@ impl GuiPanels {
         egui::Panel::left("control_panel")
             .resizable(false)
             .exact_size(PANEL_WIDTH_POINTS)
-            .show_inside(root_ui, |ui| {
+            .show(root_ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Ray Tracer");
                     ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
@@ -109,7 +109,7 @@ impl GuiPanels {
                 });
             });
 
-        egui::CentralPanel::default().show_inside(root_ui, |_| {});
+        egui::CentralPanel::default().show(root_ui, |_| {});
     }
 
     pub fn send(&self, req: PushRender) -> Result<()> {

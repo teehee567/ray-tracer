@@ -18,7 +18,7 @@ use crate::vulkan::core::pipeline::create_compute_pipeline;
 use crate::vulkan::core::reflect::{ReflectedBinding, reflect_descriptor_bindings};
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
 
-const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/main.comp.spv");
+const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/pt_mega.spv");
 
 pub struct PathTracer {
     pub pipeline: vk::Pipeline,

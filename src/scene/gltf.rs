@@ -1,4 +1,4 @@
-use glam::{Mat4, UVec2, Vec2, Vec3, Vec4};
+use glam::{Mat4, UVec2, Vec2, Vec3, Vec4, camera::rh::view};
 use serde_yaml::Value;
 
 use crate::{
@@ -20,7 +20,7 @@ fn camera_lake() -> CameraBufferObject {
     };
     let resolution = UVec2::new(1920, 1080);
     let look_at = Vec3::new(0.0, 0.0, 0.0);
-    ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+    ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
     let ratio = resolution[0] as f32 / resolution[1] as f32;
     let (u, v) = if ratio > 1.0 {
@@ -43,7 +43,7 @@ fn camera_car() -> CameraBufferObject {
     };
     let resolution = UVec2::new(1920, 1080);
     let look_at = Vec3::new(0.0, 0.0, 0.0);
-    ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+    ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
     let ratio = resolution[0] as f32 / resolution[1] as f32;
     let (u, v) = if ratio > 1.0 {
@@ -66,7 +66,7 @@ fn camera_sponza() -> CameraBufferObject {
     };
     let resolution = UVec2::new(1920, 1080);
     let look_at = Vec3::new(-4.0, 2.0, 0.0);
-    ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+    ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
     let ratio = resolution[0] as f32 / resolution[1] as f32;
     let (u, v) = if ratio > 1.0 {
@@ -91,7 +91,7 @@ fn camera_mclaren() -> CameraBufferObject {
     let _rotation = Vec3::new(-2.5, 210., -0.);
 
     let look_at = Vec3::new(0.0, 0.0, 0.0);
-    ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+    ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
     let ratio = resolution[0] as f32 / resolution[1] as f32;
     let (u, v) = if ratio > 1.0 {
@@ -114,7 +114,7 @@ fn camera_interior() -> CameraBufferObject {
     };
     let resolution = UVec2::new(1920, 1080);
     let look_at = Vec3::new(0.0, 0.0, 0.0);
-    ubo.rotation = AMat4(Mat4::look_at_rh(ubo.location.0, look_at, Vec3::Y).transpose());
+    ubo.rotation = AMat4(view::look_at_mat4(ubo.location.0, look_at, Vec3::Y).transpose());
 
     let ratio = resolution[0] as f32 / resolution[1] as f32;
     let (u, v) = if ratio > 1.0 {

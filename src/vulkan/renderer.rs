@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use crossbeam_channel::Sender;
+use glam::camera::rh::proj::directx;
 use glam::{Mat3, Mat4, Vec3};
 use log::info;
 use vulkanalia::prelude::v1_0::*;
@@ -482,7 +483,7 @@ impl VulkanRenderer {
         let tan_half_y = view_port_uv.y / (2.0 * cam.focal_length.0);
         let fov_y = 2.0 * tan_half_y.atan();
         let aspect = view_port_uv.x / view_port_uv.y;
-        let mut proj = Mat4::perspective_rh(fov_y, aspect, 0.01, 10_000.0);
+        let mut proj = directx::perspective(fov_y, aspect, 0.01, 10_000.0);
         // flip for vulkan
         proj.y_axis.y *= -1.0;
         proj * view
