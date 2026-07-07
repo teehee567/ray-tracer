@@ -63,6 +63,40 @@ pub fn reflect_descriptor_bindings(
     Ok(out)
 }
 
+/// Merge per-kernel reflections into one interface (union over kernels,
+/// stages OR'd). Fails if two kernels disagree on a binding's type/count —
+/// that would make a shared pipeline layout impossible.
+pub fn merge_reflected(kernels: &[Vec<ReflectedBinding>]) -> Result<Vec<ReflectedBinding>> {
+    let mut out: Vec<ReflectedBinding> = Vec::new();
+    for reflected in kernels {
+        for b in reflected {
+            match out
+                .iter_mut()
+                .find(|e| e.set == b.set && e.binding == b.binding)
+            {
+                Some(existing) => {
+                    if existing.descriptor_type != b.descriptor_type
+                        || existing.count != b.count
+                        || existing.is_runtime_array != b.is_runtime_array
+                    {
+                        bail!(
+                            "kernels disagree at set {} binding {}: {:?} vs {:?}",
+                            b.set,
+                            b.binding,
+                            existing,
+                            b
+                        );
+                    }
+                    existing.stages |= b.stages;
+                }
+                None => out.push(b.clone()),
+            }
+        }
+    }
+    out.sort_by_key(|b| (b.set, b.binding));
+    Ok(out)
+}
+
 pub fn layout_bindings_for_set(
     reflected: &[ReflectedBinding],
     set: u32,

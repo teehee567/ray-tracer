@@ -11,14 +11,23 @@ use notify_debouncer_mini::{DebounceEventResult, Debouncer, new_debouncer};
 
 use crate::app::render_controller::RenderCommand;
 use crate::gui::PushGui;
+use crate::vulkan::PtShaderSet;
 
-/// Freshly compiled path tracer SPIR-V on its way to the render thread.
+/// Freshly compiled path tracer kernels on their way to the render thread.
 #[derive(Clone)]
-pub struct ShaderBlob(pub Arc<Vec<u8>>);
+pub struct ShaderBlob(pub Arc<PtShaderSet>);
 
 impl fmt::Debug for ShaderBlob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ShaderBlob({} bytes)", self.0.len())
+        let s = &self.0;
+        let total = s.mega.len()
+            + s.raygen.len()
+            + s.intersect.len()
+            + s.shade.len()
+            + s.shadow.len()
+            + s.accumulate.len()
+            + s.lut_bake.len();
+        write!(f, "ShaderBlob({total} bytes, 7 kernels)")
     }
 }
 
@@ -137,8 +146,8 @@ fn reload_worker(
 
         log::info!("recompiling all shaders ({request:?})");
         match compile_all_shaders(dir) {
-            Ok(spv) => {
-                let _ = command_tx.send(RenderCommand::ReloadShader(ShaderBlob(Arc::new(spv))));
+            Ok(set) => {
+                let _ = command_tx.send(RenderCommand::ReloadShader(ShaderBlob(Arc::new(set))));
             }
             Err(err) => {
                 log::warn!("shader compile failed:\n{err}");
@@ -148,7 +157,7 @@ fn reload_worker(
     }
 }
 
-fn compile_all_shaders(shader_dir: &Path) -> Result<Vec<u8>, String> {
+fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
 
     #[cfg(target_os = "windows")]
@@ -178,16 +187,28 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<Vec<u8>, String> {
         return Err(format!("{stdout}{stderr}"));
     }
 
-    let out_path = shader_dir.join("out/pt_mega.spv");
-    let spv = fs::read(&out_path)
-        .map_err(|err| format!("failed to read {}: {err}", out_path.display()))?;
+    let read = |name: &str| read_spv(&shader_dir.join("out").join(name));
+    Ok(PtShaderSet {
+        mega: read("pt_mega.spv")?,
+        raygen: read("pt_raygen.spv")?,
+        intersect: read("pt_intersect.spv")?,
+        shade: read("pt_shade.spv")?,
+        shadow: read("pt_shadow.spv")?,
+        accumulate: read("pt_accumulate.spv")?,
+        lut_bake: read("pt_lut_bake.spv")?,
+    })
+}
+
+fn read_spv(path: &Path) -> Result<Vec<u8>, String> {
+    let spv =
+        fs::read(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
 
     // guard before the bytes ever reach vkCreateShaderModule
     let valid = spv.len() >= 4 && spv.len() % 4 == 0 && spv[..4] == 0x0723_0203u32.to_le_bytes();
     if !valid {
         return Err(format!(
             "shader build produced invalid SPIR-V at {}",
-            out_path.display()
+            path.display()
         ));
     }
     Ok(spv)

@@ -1,4 +1,5 @@
 mod descriptors;
+mod wavefront;
 
 use anyhow::Result;
 use glam::UVec2;
@@ -18,7 +19,33 @@ use crate::vulkan::core::pipeline::create_compute_pipeline;
 use crate::vulkan::core::reflect::{ReflectedBinding, reflect_descriptor_bindings};
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
 
+use wavefront::Wavefront;
+
 const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/pt_mega.spv");
+
+/// The full set of freshly compiled pt kernels, as produced by the shader
+/// hot-reload worker (out/pt_*.spv).
+#[derive(Clone)]
+pub struct PtShaderSet {
+    pub mega: Vec<u8>,
+    pub raygen: Vec<u8>,
+    pub intersect: Vec<u8>,
+    pub shade: Vec<u8>,
+    pub shadow: Vec<u8>,
+    pub accumulate: Vec<u8>,
+    pub lut_bake: Vec<u8>,
+}
+
+/// Which path tracer the compute submission runs this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtDispatch {
+    /// BIGPLAN Phase 2 wavefront graph — the production path.
+    Wavefront,
+    /// Single-dispatch megakernel (M-A reference, kept for parity A/B).
+    Megakernel,
+    /// No path tracing this frame (e.g. heatmap mode).
+    Off,
+}
 
 pub struct PathTracer {
     pub pipeline: vk::Pipeline,
@@ -28,6 +55,7 @@ pub struct PathTracer {
     pub descriptor_sets: Vec<vk::DescriptorSet>,
     // hot reloads must preserve the reflected bindings
     binding_signature: Vec<ReflectedBinding>,
+    wavefront: Wavefront,
     // each buffer is written after its frame fence signals
     pub uniform_buffers: Vec<Buffer>,
     pub ssbo: Buffer,
@@ -42,8 +70,8 @@ pub struct PathTracer {
 
 impl PathTracer {
     // device must be idle
-    pub unsafe fn rebuild_pipeline(&mut self, device: &Device, shader_spv: &[u8]) -> Result<()> {
-        let reflected = reflect_descriptor_bindings(shader_spv, vk::ShaderStageFlags::COMPUTE)?;
+    pub unsafe fn rebuild_pipelines(&mut self, device: &Device, set: &PtShaderSet) -> Result<()> {
+        let reflected = reflect_descriptor_bindings(&set.mega, vk::ShaderStageFlags::COMPUTE)?;
         if reflected != self.binding_signature {
             anyhow::bail!(
                 "shader binding interface changed; keeping current pipeline.\n  reloaded: {reflected:?}\n  expected: {:?}",
@@ -51,8 +79,12 @@ impl PathTracer {
             );
         }
 
+        // wavefront first: it validates its own merged interface and swaps
+        // atomically, so a rejected reload leaves everything running
+        self.wavefront.rebuild_pipelines(device, set)?;
+
         let (pipeline_layout, pipeline) =
-            create_compute_pipeline(device, self.descriptor_set_layout, shader_spv)?;
+            create_compute_pipeline(device, self.descriptor_set_layout, &set.mega)?;
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         self.pipeline = pipeline;
@@ -150,6 +182,7 @@ impl PathTracer {
             descriptors::create_layout(&ctx.device, &binding_signature, textures.len())?;
         let (pipeline_layout, pipeline) =
             create_compute_pipeline(&ctx.device, descriptor_set_layout, PATH_TRACER_SPV)?;
+        let wavefront = Wavefront::new(ctx, descriptor_set_layout, extent)?;
         let descriptor_pool = descriptors::create_pool(
             &ctx.device,
             &binding_signature,
@@ -180,6 +213,7 @@ impl PathTracer {
             descriptor_pool,
             descriptor_sets,
             binding_signature,
+            wavefront,
             uniform_buffers,
             ssbo,
             accumulator,
@@ -274,6 +308,8 @@ impl PathTracer {
             &self.framebuffer_images,
             self.accumulator.view,
         );
+        self.wavefront
+            .handle_resize(ctx, vk::Extent2D { width: w, height: h })?;
         Ok(())
     }
 
@@ -297,13 +333,13 @@ impl PathTracer {
     }
 
     pub unsafe fn record_dispatch(
-        &self,
+        &mut self,
         device: &Device,
         command_buffer: vk::CommandBuffer,
         frame_index: usize,
         render_extent: UVec2,
         query_pool: vk::QueryPool,
-        path_trace: bool,
+        mode: PtDispatch,
     ) -> Result<()> {
         let info = vk::CommandBufferBeginInfo::builder();
 
@@ -318,38 +354,53 @@ impl PathTracer {
             first_query,
         );
 
-        if path_trace && render_extent.x > 0 && render_extent.y > 0 {
-            // serialize accumulator access across submissions
-            let accumulate_barrier = vk::MemoryBarrier::builder()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-            device.cmd_pipeline_barrier(
-                command_buffer,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[accumulate_barrier],
-                &[] as &[vk::BufferMemoryBarrier],
-                &[] as &[vk::ImageMemoryBarrier],
-            );
+        if mode != PtDispatch::Off && render_extent.x > 0 && render_extent.y > 0 {
+            match mode {
+                PtDispatch::Wavefront => {
+                    self.wavefront.record(
+                        device,
+                        command_buffer,
+                        self.descriptor_sets[frame_index],
+                        render_extent,
+                    );
+                }
+                PtDispatch::Megakernel => {
+                    // serialize accumulator access across submissions
+                    let accumulate_barrier = vk::MemoryBarrier::builder()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                        );
+                    device.cmd_pipeline_barrier(
+                        command_buffer,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[accumulate_barrier],
+                        &[] as &[vk::BufferMemoryBarrier],
+                        &[] as &[vk::ImageMemoryBarrier],
+                    );
 
-            device.cmd_bind_pipeline(
-                command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
-            );
-            device.cmd_bind_descriptor_sets(
-                command_buffer,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipeline_layout,
-                0,
-                &[self.descriptor_sets[frame_index]],
-                &[],
-            );
+                    device.cmd_bind_pipeline(
+                        command_buffer,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        command_buffer,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipeline_layout,
+                        0,
+                        &[self.descriptor_sets[frame_index]],
+                        &[],
+                    );
 
-            let groups_x = render_extent.x.div_ceil(TILE_SIZE);
-            let groups_y = render_extent.y.div_ceil(TILE_SIZE);
-            device.cmd_dispatch(command_buffer, groups_x.max(1), groups_y.max(1), 1);
+                    let groups_x = render_extent.x.div_ceil(TILE_SIZE);
+                    let groups_y = render_extent.y.div_ceil(TILE_SIZE);
+                    device.cmd_dispatch(command_buffer, groups_x.max(1), groups_y.max(1), 1);
+                }
+                PtDispatch::Off => unreachable!(),
+            }
         }
 
         device.cmd_write_timestamp(
@@ -365,6 +416,7 @@ impl PathTracer {
     }
 
     pub unsafe fn destroy(&mut self, device: &Device) {
+        self.wavefront.destroy(device);
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         device.destroy_descriptor_pool(self.descriptor_pool, None);

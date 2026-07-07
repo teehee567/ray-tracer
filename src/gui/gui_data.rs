@@ -5,17 +5,25 @@ use crate::gui::components::perf_graph::PERF_HISTORY_LEN;
 /// Which backend output is shown in the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RenderMode {
-    PathTracer,
+    /// Wavefront path tracer (the production path).
     #[default]
+    PathTracer,
+    /// Single-dispatch megakernel — the M-A reference, kept for parity A/B.
+    Megakernel,
     BvhHeatmap,
 }
 
 impl RenderMode {
-    pub const ALL: [RenderMode; 2] = [RenderMode::PathTracer, RenderMode::BvhHeatmap];
+    pub const ALL: [RenderMode; 3] = [
+        RenderMode::PathTracer,
+        RenderMode::Megakernel,
+        RenderMode::BvhHeatmap,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            RenderMode::PathTracer => "Path tracer",
+            RenderMode::PathTracer => "Path tracer (wavefront)",
+            RenderMode::Megakernel => "Path tracer (mega)",
             RenderMode::BvhHeatmap => "BVH heatmap",
         }
     }

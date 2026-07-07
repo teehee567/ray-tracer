@@ -21,7 +21,7 @@ use super::core::context::VulkanContext;
 use super::core::swapchain::Swapchain;
 use super::core::sync::SyncState;
 use super::gui_renderer::GuiRenderer;
-use super::path_tracer::PathTracer;
+use super::path_tracer::{PathTracer, PtDispatch, PtShaderSet};
 use super::present::{HeatmapParams, PresentFrame, PresentTimers, record_present_commands};
 use super::utils::gpu_timer::GpuTimer;
 
@@ -56,7 +56,7 @@ pub struct VulkanRenderer {
     gui_sender: Option<Sender<PushGui>>,
     render_mode: RenderMode,
     heatmap_band: (u32, u32),
-    last_shader_spv: Option<Arc<Vec<u8>>>,
+    last_shader_spv: Option<Arc<PtShaderSet>>,
 }
 
 impl VulkanRenderer {
@@ -181,10 +181,10 @@ impl VulkanRenderer {
         self.frame as u32
     }
 
-    pub unsafe fn reload_path_tracer_shader(&mut self, spv: &Arc<Vec<u8>>) -> Result<()> {
+    pub unsafe fn reload_path_tracer_shader(&mut self, set: &Arc<PtShaderSet>) -> Result<()> {
         self.ctx.device.device_wait_idle()?;
-        self.path_tracer.rebuild_pipeline(&self.ctx.device, spv)?;
-        self.last_shader_spv = Some(spv.clone());
+        self.path_tracer.rebuild_pipelines(&self.ctx.device, set)?;
+        self.last_shader_spv = Some(set.clone());
         // restart accumulation so old-shader samples aren't blended in
         self.frame = 0;
         Ok(())
@@ -208,7 +208,7 @@ impl VulkanRenderer {
             },
         )?;
         if let Some(spv) = &self.last_shader_spv {
-            if let Err(e) = new_path_tracer.rebuild_pipeline(&self.ctx.device, spv) {
+            if let Err(e) = new_path_tracer.rebuild_pipelines(&self.ctx.device, spv) {
                 log::warn!("scene reload kept embedded shader: {e}");
             }
         }
@@ -279,7 +279,12 @@ impl VulkanRenderer {
 
         device.reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
 
-        let path_trace = self.render_mode == RenderMode::PathTracer;
+        let mode = match self.render_mode {
+            RenderMode::PathTracer => PtDispatch::Wavefront,
+            RenderMode::Megakernel => PtDispatch::Megakernel,
+            RenderMode::BvhHeatmap => PtDispatch::Off,
+        };
+        let path_trace = mode != PtDispatch::Off;
         // freeze accumulation counter if showing heatmap
         if path_trace {
             self.update_uniform_buffer(frame_index)?;
@@ -291,7 +296,7 @@ impl VulkanRenderer {
             frame_index,
             render_extent,
             self.compute_timer.query_pool(),
-            path_trace,
+            mode,
         )?;
 
         device.reset_fences(&[self.sync.frame_fences[frame_index]])?;

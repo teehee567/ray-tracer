@@ -48,11 +48,13 @@ struct ShadowRay {            // 48 B
 [[vk::binding(9, 1)]] RWStructuredBuffer<QueueHeader> queue_headers; // [3]: A, B, shadow
 [[vk::binding(13, 1)]] RWStructuredBuffer<uint> path_media;       // mat:20 | inside:1 | hero:2 | walk:6 | _:3
 
-// Per-bounce index, pushed by the host on the shade/intersect dispatches
-// (§2.6 "b source"). One shared pipeline layout across all pt kernels.
+// Per-bounce index + feature flags, pushed by the host on every wavefront
+// dispatch (§2.6 "b source"). One shared pipeline layout across all pt
+// kernels — 8 bytes, stable so later features (ReSTIR gate) don't change it.
 [[vk::push_constant]] ConstantBuffer<PtPush> pt_push;
 struct PtPush {
     uint bounce;
+    uint flags;      // bit 0: ReSTIR DI at b == 0 (Phase 4; unused until then)
 };
 
 // Append `payload` to queue `qid`, keeping groups_x == ceil(count/GROUP) so
@@ -78,4 +80,14 @@ void shadow_push(ShadowRay r) {
 // Read entry `idx` of the bounce's consumer queue (A on even bounces).
 uint queue_read(uint parity, uint idx) {
     return parity == 0u ? ray_queue_a[idx] : ray_queue_b[idx];
+}
+
+// Push to the producer queue of the given parity. Branches so each call
+// site resolves its buffer statically — a `parity ? a : b` resource select
+// would force the VariablePointers capability, which the host doesn't enable.
+void queue_push_parity(uint parity, uint payload) {
+    if (parity == 0u)
+        queue_push(QUEUE_A, ray_queue_a, payload);
+    else
+        queue_push(QUEUE_B, ray_queue_b, payload);
 }

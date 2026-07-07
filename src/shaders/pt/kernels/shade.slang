@@ -74,8 +74,7 @@ bool medium_step(uint slot, uint nxt_parity, float3 ro, float3 rd,
     path_throughput[slot] = float4(beta, 0.0);
     path_media[slot] = media;
     path_rng[slot] = rng_state;
-    queue_push(QUEUE_A + nxt_parity,
-               nxt_parity == 0u ? ray_queue_a : ray_queue_b, slot);
+    queue_push_parity(nxt_parity, slot);
     return true;
 }
 
@@ -223,8 +222,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     path_throughput[slot] = float4(beta, bs.is_delta ? 0.0 : bs.pdf);
     path_media[slot] = media;
     path_rng[slot] = rng_state;
-    queue_push(QUEUE_A + nxt_parity,
-               nxt_parity == 0u ? ray_queue_a : ray_queue_b, slot);
+    queue_push_parity(nxt_parity, slot);
 
     // --- 8. AOVs at b == 0 (M-D) — G-buffer bindings 10–12 land with ReSTIR ----
 }

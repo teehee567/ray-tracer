@@ -90,6 +90,52 @@ impl Image {
         })
     }
 
+    /// A 3D image (e.g. the dielectric-albedo LUT). Uses `desc` for
+    /// format/usage/properties; `depth` is the z extent.
+    pub unsafe fn new_3d(ctx: &VulkanContext, desc: &ImageDesc, depth: u32) -> Result<Self> {
+        let info = vk::ImageCreateInfo::builder()
+            .image_type(vk::ImageType::_3D)
+            .format(desc.format)
+            .extent(vk::Extent3D {
+                width: desc.width.max(1),
+                height: desc.height.max(1),
+                depth: depth.max(1),
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(desc.usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let image = ctx.device.create_image(&info, None)?;
+
+        let requirements = ctx.device.get_image_memory_requirements(image);
+        let alloc_info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(requirements.size)
+            .memory_type_index(get_memory_type_index(ctx, desc.properties, requirements)?);
+
+        let memory = ctx.device.allocate_memory(&alloc_info, None)?;
+        ctx.device.bind_image_memory(image, memory, 0)?;
+
+        let view_info = vk::ImageViewCreateInfo::builder()
+            .image(image)
+            .view_type(vk::ImageViewType::_3D)
+            .format(desc.format)
+            .subresource_range(subresource_range(1));
+
+        let view = ctx.device.create_image_view(&view_info, None)?;
+
+        Ok(Self {
+            image,
+            memory,
+            view,
+            width: desc.width,
+            height: desc.height,
+        })
+    }
+
     pub unsafe fn destroy(&mut self, device: &Device) {
         if self.view != vk::ImageView::null() {
             device.destroy_image_view(self.view, None);

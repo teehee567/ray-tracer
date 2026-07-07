@@ -23,6 +23,18 @@ pub unsafe fn create_compute_pipeline(
     let layout_info = vk::PipelineLayoutCreateInfo::builder().set_layouts(&set_layouts);
     let pipeline_layout = device.create_pipeline_layout(&layout_info, None)?;
 
+    let pipeline = create_compute_pipeline_with_layout(device, pipeline_layout, shader_spv)?;
+
+    Ok((pipeline_layout, pipeline))
+}
+
+/// Compute pipeline on a caller-owned pipeline layout (shared across the
+/// wavefront kernels).
+pub unsafe fn create_compute_pipeline_with_layout(
+    device: &Device,
+    pipeline_layout: vk::PipelineLayout,
+    shader_spv: &[u8],
+) -> Result<vk::Pipeline> {
     let shader = create_shader_module(device, shader_spv)?;
 
     let stage_info = vk::PipelineShaderStageCreateInfo::builder()
@@ -41,7 +53,7 @@ pub unsafe fn create_compute_pipeline(
 
     device.destroy_shader_module(shader, None);
 
-    Ok((pipeline_layout, pipeline))
+    Ok(pipeline)
 }
 
 pub struct GraphicsPipelineConfig<'a> {

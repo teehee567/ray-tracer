@@ -1,6 +1,6 @@
 //! The Vulkan backend. The rest of the crate interacts with it solely
-//! through [`VulkanRenderer`] and [`OFFSCREEN_FRAME_COUNT`]; no vulkanalia
-//! types escape this module.
+//! through [`VulkanRenderer`], [`OFFSCREEN_FRAME_COUNT`] and the plain-bytes
+//! [`PtShaderSet`]; no vulkanalia types escape this module.
 
 pub mod constants;
 pub mod core;
@@ -12,4 +12,5 @@ mod renderer;
 mod utils;
 
 pub use constants::OFFSCREEN_FRAME_COUNT;
+pub use path_tracer::PtShaderSet;
 pub use renderer::VulkanRenderer;
