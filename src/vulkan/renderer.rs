@@ -55,6 +55,10 @@ pub struct VulkanRenderer {
     present_rate: FPSCounter,
     gui_sender: Option<Sender<PushGui>>,
     render_mode: RenderMode,
+    /// ReSTIR DI on the wavefront path; off = plain NEE ground truth.
+    restir_di: bool,
+    /// Last camera pose handed to the GPU — the ReSTIR reprojection source.
+    prev_camera: Option<(Vec3, Mat4)>,
     heatmap_band: (u32, u32),
     last_shader_spv: Option<Arc<PtShaderSet>>,
 }
@@ -115,6 +119,8 @@ impl VulkanRenderer {
             present_rate: FPSCounter::new(60),
             gui_sender: None,
             render_mode: RenderMode::default(),
+            restir_di: true,
+            prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
         })
@@ -267,17 +273,17 @@ impl VulkanRenderer {
     }
 
     pub unsafe fn dispatch_compute(&mut self, frame_index: usize) -> Result<()> {
-        let device = &self.ctx.device;
-
         self.sync.timeline_counter += 1;
         let timeline_value = self.sync.timeline_counter;
         self.sync.slot_timeline_values[frame_index] = timeline_value;
 
         let command_buffer = self.sync.compute_command_buffers[frame_index];
 
-        self.compute_timer.read_slot(device, frame_index)?;
+        self.compute_timer.read_slot(&self.ctx.device, frame_index)?;
 
-        device.reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
+        self.ctx
+            .device
+            .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
 
         let mode = match self.render_mode {
             RenderMode::PathTracer => PtDispatch::Wavefront,
@@ -289,7 +295,12 @@ impl VulkanRenderer {
         if path_trace {
             self.update_uniform_buffer(frame_index)?;
         }
+        let restir = self.restir_di && mode == PtDispatch::Wavefront;
+        // frame == 0 covers every invalidation path (camera/scene/resize/
+        // reload all reset the accumulation counter)
+        let history_valid = self.frame > 0;
         let render_extent = self.path_tracer.render_size();
+        let device = &self.ctx.device;
         self.path_tracer.record_dispatch(
             device,
             command_buffer,
@@ -297,6 +308,8 @@ impl VulkanRenderer {
             render_extent,
             self.compute_timer.query_pool(),
             mode,
+            restir,
+            history_valid,
         )?;
 
         device.reset_fences(&[self.sync.frame_fences[frame_index]])?;
@@ -343,6 +356,12 @@ impl VulkanRenderer {
             match command {
                 PushRender::SetHeatmapBand { low, high } => self.heatmap_band = (*low, *high),
                 PushRender::SetRenderMode(mode) => self.render_mode = *mode,
+                PushRender::SetRestirDi(enabled) => {
+                    self.restir_di = *enabled;
+                    // restart accumulation: the two estimators may not match
+                    // exactly (documented ReSTIR bias stance)
+                    self.frame = 0;
+                }
                 PushRender::SaveFrame(path) => save_request = Some(path.clone()),
             }
         }
@@ -467,12 +486,23 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    unsafe fn update_uniform_buffer(&self, frame_index: usize) -> Result<()> {
+    unsafe fn update_uniform_buffer(&mut self, frame_index: usize) -> Result<()> {
         let mut ubo = self.scene.get_camera_controls();
         let render_extent = self.path_tracer.render_size();
         ubo.resolution = AUVec2(render_extent);
         ubo.view_port_uv = AVec2(viewport_uv(render_extent));
         ubo.time = Au32(self.frame as u32);
+
+        // ReSTIR reprojection source: last frame's pose (current on frame 0)
+        let current = (ubo.location.0, ubo.rotation.0);
+        let (prev_origin, prev_rotation) = self.prev_camera.unwrap_or(current);
+        self.path_tracer.write_restir_camera(
+            &self.ctx.device,
+            frame_index,
+            prev_origin,
+            prev_rotation,
+        )?;
+        self.prev_camera = Some(current);
 
         self.path_tracer.uniform_buffers[frame_index]
             .write(&self.ctx.device, std::slice::from_ref(&ubo))

@@ -172,6 +172,14 @@ impl GuiPanels {
             let _ = self.send(PushRender::SetRenderMode(gui_data.render_mode));
         }
 
+        if gui_data.render_mode == RenderMode::PathTracer {
+            let previous_restir = gui_data.restir_di;
+            ui.checkbox(&mut gui_data.restir_di, "ReSTIR DI");
+            if gui_data.restir_di != previous_restir {
+                let _ = self.send(PushRender::SetRestirDi(gui_data.restir_di));
+            }
+        }
+
         if gui_data.render_mode != RenderMode::BvhHeatmap {
             return;
         }

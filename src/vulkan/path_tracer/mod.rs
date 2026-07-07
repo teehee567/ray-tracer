@@ -34,6 +34,8 @@ pub struct PtShaderSet {
     pub shadow: Vec<u8>,
     pub accumulate: Vec<u8>,
     pub lut_bake: Vec<u8>,
+    pub restir_temporal: Vec<u8>,
+    pub restir_spatial: Vec<u8>,
 }
 
 /// Which path tracer the compute submission runs this frame.
@@ -317,6 +319,19 @@ impl PathTracer {
         UVec2::new(self.accumulator.width, self.accumulator.height)
     }
 
+    /// Prev-camera pose for ReSTIR temporal reprojection; written alongside
+    /// the camera UBO for the same frame slot.
+    pub unsafe fn write_restir_camera(
+        &self,
+        device: &Device,
+        frame_index: usize,
+        prev_origin: glam::Vec3,
+        prev_rotation: glam::Mat4,
+    ) -> Result<()> {
+        self.wavefront
+            .write_restir_camera(device, frame_index, prev_origin, prev_rotation)
+    }
+
     pub unsafe fn upload_scene(&self, device: &Device, scene: &Scene) -> Result<()> {
         let sizes = buffer_sizes(scene);
         let total_size: u64 = sizes.iter().sum();
@@ -340,6 +355,8 @@ impl PathTracer {
         render_extent: UVec2,
         query_pool: vk::QueryPool,
         mode: PtDispatch,
+        restir_enabled: bool,
+        history_valid: bool,
     ) -> Result<()> {
         let info = vk::CommandBufferBeginInfo::builder();
 
@@ -362,6 +379,9 @@ impl PathTracer {
                         command_buffer,
                         self.descriptor_sets[frame_index],
                         render_extent,
+                        frame_index,
+                        restir_enabled,
+                        history_valid,
                     );
                 }
                 PtDispatch::Megakernel => {

@@ -22,6 +22,9 @@ import surface;
 import openpbr;
 import medium;
 import sss;
+#ifdef PT_RESTIR
+import reservoir;
+#endif
 
 static const float EPS = 0.001;
 
@@ -159,22 +162,63 @@ void main(uint3 tid: SV_DispatchThreadID) {
         store_radiance(slot, mis_w * beta * emitted);
     }
 
-    // --- 4. NEE -> premultiplied shadow ray ------------------------------------
-    LightSample ls;
-    if (sample_lights(g.p, rng_state, ls) && ls.pdf > 0.0) {
-        float bsdf_pdf;
-        float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
-        if (any(f > 0.0)) {
-            float mis_w = ls.is_delta ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
-            float side = dot(ffnormal, ls.dir) >= 0.0 ? 1.0 : -1.0;
-            ShadowRay sr;
-            sr.origin = g.p + side * ffnormal * EPS;
-            sr.t_max = ls.dist - 2.0 * EPS;
-            sr.dir = ls.dir;
-            sr.pixel = slot;
-            sr.contribution = beta * f * ls.radiance * mis_w / ls.pdf;
-            sr._pad = 0.0;
-            shadow_push(sr);
+    // --- 4. direct lighting: ReSTIR reservoir at b == 0, NEE otherwise ---------
+    bool restir_here = false;
+#ifdef PT_RESTIR
+    restir_here = bounce == 0u && (pt_push.flags & PT_FLAG_RESTIR_DI) != 0u;
+    if (restir_here) {
+        // final reservoir (post-spatial); full BSDF eval here, one final
+        // shadow ray. Bounces >= 1 keep standard NEE below.
+        Reservoir r = r_prev[slot];
+        float3 wi_r, contribution;
+        float dist_r;
+        if (r.w > 0.0 && light_ref_contribution(r.y, g.p, wi_r, dist_r, contribution)) {
+            float bsdf_pdf;
+            float3 f = bsdf_eval(s, g, wo, wi_r, bsdf_pdf);
+            // MIS against BSDF sampling, so this direct estimate and the
+            // bounce-1 emitter-hit term (step 3, weighted by w_bsdf) sum to
+            // the full direct lighting instead of double-counting. Point
+            // lights are delta -> weight 1 (no BSDF ray ever reaches them).
+            // contribution * r.w is the solid-angle estimate, so nee_pdf here
+            // is the standard NEE solid-angle pdf of the selected sample.
+            float mis_w = 1.0;
+            if (light_ref_kind(r.y) == LIGHT_REF_TRI) {
+                EmissiveTri et = emissive_tris[light_ref_index(r.y)];
+                float nee_pdf = light_pdf_for_hit(et.tri_index, dist_r, wi_r);
+                mis_w = power_heuristic(nee_pdf, bsdf_pdf);
+            }
+            float3 c = beta * f * contribution * r.w * mis_w;
+            if (any(c > 0.0)) {
+                float side = dot(ffnormal, wi_r) >= 0.0 ? 1.0 : -1.0;
+                ShadowRay sr;
+                sr.origin = g.p + side * ffnormal * EPS;
+                sr.t_max = dist_r - 2.0 * EPS;
+                sr.dir = wi_r;
+                sr.pixel = slot;
+                sr.contribution = c;
+                sr._pad = 0.0;
+                shadow_push(sr);
+            }
+        }
+    }
+#endif
+    if (!restir_here) {
+        LightSample ls;
+        if (sample_lights(g.p, rng_state, ls) && ls.pdf > 0.0) {
+            float bsdf_pdf;
+            float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
+            if (any(f > 0.0)) {
+                float mis_w = ls.is_delta ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
+                float side = dot(ffnormal, ls.dir) >= 0.0 ? 1.0 : -1.0;
+                ShadowRay sr;
+                sr.origin = g.p + side * ffnormal * EPS;
+                sr.t_max = ls.dist - 2.0 * EPS;
+                sr.dir = ls.dir;
+                sr.pixel = slot;
+                sr.contribution = beta * f * ls.radiance * mis_w / ls.pdf;
+                sr._pad = 0.0;
+                shadow_push(sr);
+            }
         }
     }
 

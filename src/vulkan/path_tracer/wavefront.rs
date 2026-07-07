@@ -44,12 +44,27 @@ const HEADER_SHADOW: u64 = 2;
 const HEADER_GROUPS_X: u64 = 0;
 const HEADER_COUNT: u64 = 12;
 
+/// Push-constant flags (queues.slang PT_FLAG_*).
+const FLAG_RESTIR_DI: u32 = 1;
+const FLAG_HISTORY_VALID: u32 = 2;
+
 const RAYGEN_SPV: &[u8] = include_bytes!("../../shaders/out/pt_raygen.spv");
 const INTERSECT_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect.spv");
 const SHADE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_shade.spv");
 const SHADOW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_shadow.spv");
 const ACCUMULATE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_accumulate.spv");
 const LUT_BAKE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_lut_bake.spv");
+const RESTIR_TEMPORAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_temporal.spv");
+const RESTIR_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_spatial.spv");
+
+/// Prev-camera pose for ReSTIR reprojection (reservoir.slang RestirCamera).
+/// One host-visible copy per frame in flight, written with the camera UBO.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RestirCameraUbo {
+    prev_origin: [f32; 4],
+    prev_rotation: glam::Mat4,
+}
 
 struct Pipelines {
     raygen: vk::Pipeline,
@@ -58,6 +73,8 @@ struct Pipelines {
     shadow: vk::Pipeline,
     accumulate: vk::Pipeline,
     lut_bake: vk::Pipeline,
+    restir_temporal: vk::Pipeline,
+    restir_spatial: vk::Pipeline,
 }
 
 impl Pipelines {
@@ -73,6 +90,12 @@ impl Pipelines {
             shadow: create_compute_pipeline_with_layout(device, layout, &set.shadow)?,
             accumulate: create_compute_pipeline_with_layout(device, layout, &set.accumulate)?,
             lut_bake: create_compute_pipeline_with_layout(device, layout, &set.lut_bake)?,
+            restir_temporal: create_compute_pipeline_with_layout(
+                device,
+                layout,
+                &set.restir_temporal,
+            )?,
+            restir_spatial: create_compute_pipeline_with_layout(device, layout, &set.restir_spatial)?,
         })
     }
 
@@ -84,6 +107,8 @@ impl Pipelines {
             self.shadow,
             self.accumulate,
             self.lut_bake,
+            self.restir_temporal,
+            self.restir_spatial,
         ] {
             device.destroy_pipeline(p, None);
         }
@@ -154,20 +179,107 @@ impl PathBuffers {
     }
 }
 
+/// ReSTIR working set: reservoirs (set 2), the G-buffer it reads/writes
+/// (set 1 bindings 10–12) and the per-frame prev-camera UBOs.
+struct RestirResources {
+    r_prev: Buffer, // set 2 binding 0: last frame's final reservoirs
+    r_tmp: Buffer,  // set 2 binding 1: temporal -> spatial handoff
+    camera_ubos: Vec<Buffer>, // set 2 binding 2, one per frame in flight
+    gbuf_pos: Image,       // set 1 binding 10
+    gbuf_geom: [Image; 2], // set 1 binding 11 (temporal ping-pong)
+    aov_albedo: Image,     // set 1 binding 12
+}
+
+impl RestirResources {
+    unsafe fn create(ctx: &VulkanContext, extent: vk::Extent2D) -> Result<Self> {
+        let pixel_count = extent.width.max(1) as u64 * extent.height.max(1) as u64;
+        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let device_local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+
+        let camera_ubos = (0..crate::vulkan::constants::OFFSCREEN_FRAME_COUNT)
+            .map(|_| {
+                Buffer::new_host(
+                    ctx,
+                    std::mem::size_of::<RestirCameraUbo>() as u64,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let gbuf = |format: vk::Format| -> Result<Image> {
+            Image::new_2d(
+                ctx,
+                &ImageDesc {
+                    width: extent.width.max(1),
+                    height: extent.height.max(1),
+                    format,
+                    usage: vk::ImageUsageFlags::STORAGE,
+                    ..Default::default()
+                },
+            )
+        };
+        let gbuf_pos = gbuf(vk::Format::R32G32B32A32_SFLOAT)?;
+        let gbuf_geom = [
+            gbuf(vk::Format::R32G32B32A32_SFLOAT)?,
+            gbuf(vk::Format::R32G32B32A32_SFLOAT)?,
+        ];
+        let aov_albedo = gbuf(vk::Format::R16G16B16A16_SFLOAT)?;
+
+        with_single_time(&ctx.device, ctx.command_pool, ctx.compute_queue, |cb| {
+            for image in [&gbuf_pos, &gbuf_geom[0], &gbuf_geom[1], &aov_albedo] {
+                cmd_transition_image_layout(
+                    &ctx.device,
+                    cb,
+                    image.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                    1,
+                )?;
+            }
+            Ok(())
+        })?;
+
+        Ok(Self {
+            r_prev: Buffer::new(ctx, (32 * pixel_count).max(32), storage, device_local)?,
+            r_tmp: Buffer::new(ctx, (32 * pixel_count).max(32), storage, device_local)?,
+            camera_ubos,
+            gbuf_pos,
+            gbuf_geom,
+            aov_albedo,
+        })
+    }
+
+    unsafe fn destroy(&mut self, device: &Device) {
+        self.r_prev.destroy(device);
+        self.r_tmp.destroy(device);
+        for ubo in &mut self.camera_ubos {
+            ubo.destroy(device);
+        }
+        self.gbuf_pos.destroy(device);
+        for image in &mut self.gbuf_geom {
+            image.destroy(device);
+        }
+        self.aov_albedo.destroy(device);
+    }
+}
+
 pub struct Wavefront {
     pipeline_layout: vk::PipelineLayout,
     set1_layout: vk::DescriptorSetLayout,
+    set2_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set1: vk::DescriptorSet,
+    set2: Vec<vk::DescriptorSet>, // per frame in flight (prev-camera UBO)
     pipelines: Pipelines,
     buffers: PathBuffers,
+    restir: RestirResources,
     lut_e_ggx: Image,
     lut_dielec: Image,
     lut_sampler: vk::Sampler,
     /// false forces a LUT bake dispatch at the head of the next recorded
     /// frame (startup and after every shader reload).
     luts_baked: bool,
-    /// merged set-1 interface; hot reloads must preserve it
+    /// merged set-1/set-2 interface; hot reloads must preserve it
     binding_signature: Vec<ReflectedBinding>,
 }
 
@@ -180,6 +292,8 @@ fn embedded_shader_set() -> PtShaderSet {
         shadow: SHADOW_SPV.to_vec(),
         accumulate: ACCUMULATE_SPV.to_vec(),
         lut_bake: LUT_BAKE_SPV.to_vec(),
+        restir_temporal: RESTIR_TEMPORAL_SPV.to_vec(),
+        restir_spatial: RESTIR_SPATIAL_SPV.to_vec(),
     }
 }
 
@@ -191,6 +305,8 @@ fn reflect_wavefront(set: &PtShaderSet) -> Result<Vec<ReflectedBinding>> {
         &set.shadow,
         &set.accumulate,
         &set.lut_bake,
+        &set.restir_temporal,
+        &set.restir_spatial,
     ]
     .iter()
     .map(|spv| reflect_descriptor_bindings(spv, vk::ShaderStageFlags::COMPUTE))
@@ -207,18 +323,21 @@ impl Wavefront {
         let device = &ctx.device;
         let shaders = embedded_shader_set();
         let binding_signature = reflect_wavefront(&shaders)?;
+        let frame_count = crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
 
         let set1_bindings = layout_bindings_for_set(&binding_signature, 1, &[])?;
-        if set1_bindings.is_empty() {
-            bail!("wavefront kernels declare no set-1 bindings");
+        let set2_bindings = layout_bindings_for_set(&binding_signature, 2, &[])?;
+        if set1_bindings.is_empty() || set2_bindings.is_empty() {
+            bail!("wavefront kernels declare no set-1/set-2 bindings");
         }
         let set1_layout = create_descriptor_set_layout(device, &set1_bindings)?;
+        let set2_layout = create_descriptor_set_layout(device, &set2_bindings)?;
 
         let push_range = vk::PushConstantRange::builder()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
             .size(8); // PtPush { bounce, flags } — queues.slang
-        let set_layouts = [set0_layout, set1_layout];
+        let set_layouts = [set0_layout, set1_layout, set2_layout];
         let push_ranges = [push_range];
         let layout_info = vk::PipelineLayoutCreateInfo::builder()
             .set_layouts(&set_layouts)
@@ -227,16 +346,22 @@ impl Wavefront {
 
         let pipelines = Pipelines::create(device, pipeline_layout, &shaders)?;
 
+        // set 2 is per frame in flight (its prev-camera UBO is host-written
+        // once the frame fence signals); set 1 is a single instance
+        let mut sizes = pool_sizes(&set1_bindings, 1);
+        sizes.extend(pool_sizes(&set2_bindings, frame_count as u32));
         let pool = create_descriptor_pool(
             device,
-            &pool_sizes(&set1_bindings, 1),
-            1,
+            &sizes,
+            1 + frame_count as u32,
             vk::DescriptorPoolCreateFlags::empty(),
         )?;
         let set1 = allocate_descriptor_sets(device, pool, set1_layout, 1)?[0];
+        let set2 = allocate_descriptor_sets(device, pool, set2_layout, frame_count)?;
 
         let pixel_count = extent.width.max(1) as u64 * extent.height.max(1) as u64;
         let buffers = PathBuffers::create(ctx, pixel_count)?;
+        let restir = RestirResources::create(ctx, extent)?;
 
         // LUTs (§3.7): kept in GENERAL for both the bake (storage) and the
         // shade sampling (combined) bindings — no per-bake transitions.
@@ -287,10 +412,13 @@ impl Wavefront {
         let wavefront = Self {
             pipeline_layout,
             set1_layout,
+            set2_layout,
             pool,
             set1,
+            set2,
             pipelines,
             buffers,
+            restir,
             lut_e_ggx,
             lut_dielec,
             lut_sampler,
@@ -299,6 +427,22 @@ impl Wavefront {
         };
         wavefront.write_descriptors(device);
         Ok(wavefront)
+    }
+
+    /// Host-side prev-camera write for ReSTIR reprojection; call alongside
+    /// the camera UBO update (the slot's fence has signaled).
+    pub unsafe fn write_restir_camera(
+        &self,
+        device: &Device,
+        frame_index: usize,
+        prev_origin: glam::Vec3,
+        prev_rotation: glam::Mat4,
+    ) -> Result<()> {
+        let ubo = RestirCameraUbo {
+            prev_origin: [prev_origin.x, prev_origin.y, prev_origin.z, 0.0],
+            prev_rotation,
+        };
+        self.restir.camera_ubos[frame_index].write(device, std::slice::from_ref(&ubo))
     }
 
     unsafe fn write_descriptors(&self, device: &Device) {
@@ -323,6 +467,14 @@ impl Wavefront {
         let e_ggx_storage = [image_info(vk::Sampler::null(), self.lut_e_ggx.view, general)];
         let dielec_storage = [image_info(vk::Sampler::null(), self.lut_dielec.view, general)];
 
+        let null_sampler = vk::Sampler::null();
+        let gbuf_pos = [image_info(null_sampler, self.restir.gbuf_pos.view, general)];
+        let gbuf_geom = [
+            image_info(null_sampler, self.restir.gbuf_geom[0].view, general),
+            image_info(null_sampler, self.restir.gbuf_geom[1].view, general),
+        ];
+        let aov_albedo = [image_info(null_sampler, self.restir.aov_albedo.view, general)];
+
         let ty = vk::DescriptorType::STORAGE_BUFFER;
         let combined = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
         let storage_img = vk::DescriptorType::STORAGE_IMAGE;
@@ -337,6 +489,9 @@ impl Wavefront {
             buffer_write(self.set1, 7, ty, &queue_b),
             buffer_write(self.set1, 8, ty, &shadow),
             buffer_write(self.set1, 9, ty, &headers),
+            image_write(self.set1, 10, storage_img, &gbuf_pos),
+            image_write(self.set1, 11, storage_img, &gbuf_geom),
+            image_write(self.set1, 12, storage_img, &aov_albedo),
             buffer_write(self.set1, 13, ty, &media),
             image_write(self.set1, 14, combined, &e_ggx_sampled),
             image_write(self.set1, 15, combined, &dielec_sampled),
@@ -344,13 +499,28 @@ impl Wavefront {
             image_write(self.set1, 18, storage_img, &dielec_storage),
         ];
         device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);
+
+        // set 2: shared reservoirs + this slot's prev-camera UBO
+        let r_prev = whole(&self.restir.r_prev);
+        let r_tmp = whole(&self.restir.r_tmp);
+        for (set, ubo) in self.set2.iter().zip(&self.restir.camera_ubos) {
+            let cam = [buffer_info(ubo.buffer, 0, ubo.size)];
+            let writes = [
+                buffer_write(*set, 0, ty, &r_prev),
+                buffer_write(*set, 1, ty, &r_tmp),
+                buffer_write(*set, 2, vk::DescriptorType::UNIFORM_BUFFER, &cam),
+            ];
+            device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);
+        }
     }
 
     pub unsafe fn handle_resize(&mut self, ctx: &VulkanContext, extent: vk::Extent2D) -> Result<()> {
         // caller (PathTracer::handle_resize path) has the device idle
         self.buffers.destroy(&ctx.device);
+        self.restir.destroy(&ctx.device);
         let pixel_count = extent.width.max(1) as u64 * extent.height.max(1) as u64;
         self.buffers = PathBuffers::create(ctx, pixel_count)?;
+        self.restir = RestirResources::create(ctx, extent)?;
         self.write_descriptors(&ctx.device);
         Ok(())
     }
@@ -372,14 +542,19 @@ impl Wavefront {
         Ok(())
     }
 
-    /// Record the §2.4 frame graph. The caller began the command buffer and
-    /// binds nothing; set 0 is the scene set for this frame slot.
+    /// Record the §2.4 frame graph (with the Phase 4 ReSTIR passes spliced
+    /// between intersect0 and shade0 when enabled). The caller began the
+    /// command buffer and binds nothing; set 0 is the scene set for this
+    /// frame slot.
     pub unsafe fn record(
         &mut self,
         device: &Device,
         cb: vk::CommandBuffer,
         set0: vk::DescriptorSet,
         extent: UVec2,
+        frame_index: usize,
+        restir_enabled: bool,
+        history_valid: bool,
     ) {
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let transfer = vk::PipelineStageFlags::TRANSFER;
@@ -420,9 +595,12 @@ impl Wavefront {
             vk::PipelineBindPoint::COMPUTE,
             self.pipeline_layout,
             0,
-            &[set0, self.set1],
+            &[set0, self.set1, self.set2[frame_index]],
             &[],
         );
+
+        let flags = if restir_enabled { FLAG_RESTIR_DI } else { 0 }
+            | if restir_enabled && history_valid { FLAG_HISTORY_VALID } else { 0 };
 
         if !self.luts_baked {
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.lut_bake);
@@ -463,7 +641,7 @@ impl Wavefront {
                 );
             }
 
-            let push = [bounce, 0u32];
+            let push = [bounce, flags];
             device.cmd_push_constants(
                 cb,
                 self.pipeline_layout,
@@ -475,6 +653,29 @@ impl Wavefront {
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.intersect);
             device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE);
             barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+
+            if bounce == 0 && restir_enabled {
+                // ReSTIR DI on the primary hits: temporal (RIS + history,
+                // writes the G-buffer + r_tmp) then spatial (r_tmp -> r_prev,
+                // which shade0 consumes and next frame treats as history)
+                let gx = extent.x.div_ceil(8).max(1);
+                let gy = extent.y.div_ceil(8).max(1);
+                device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipelines.restir_temporal,
+                );
+                device.cmd_dispatch(cb, gx, gy, 1);
+                barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+
+                device.cmd_bind_pipeline(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipelines.restir_spatial,
+                );
+                device.cmd_dispatch(cb, gx, gy, 1);
+                barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+            }
 
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.shade);
             device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE);
@@ -506,7 +707,9 @@ impl Wavefront {
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         device.destroy_descriptor_pool(self.pool, None);
         device.destroy_descriptor_set_layout(self.set1_layout, None);
+        device.destroy_descriptor_set_layout(self.set2_layout, None);
         self.buffers.destroy(device);
+        self.restir.destroy(device);
         self.lut_e_ggx.destroy(device);
         self.lut_dielec.destroy(device);
         device.destroy_sampler(self.lut_sampler, None);

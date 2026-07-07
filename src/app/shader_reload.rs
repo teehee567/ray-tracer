@@ -196,6 +196,8 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
         shadow: read("pt_shadow.spv")?,
         accumulate: read("pt_accumulate.spv")?,
         lut_bake: read("pt_lut_bake.spv")?,
+        restir_temporal: read("pt_restir_di_temporal.spv")?,
+        restir_spatial: read("pt_restir_di_spatial.spv")?,
     })
 }
 

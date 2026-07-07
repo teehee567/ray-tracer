@@ -34,6 +34,8 @@ pub enum PushRender {
     SaveFrame(PathBuf),
     SetHeatmapBand { low: u32, high: u32 },
     SetRenderMode(RenderMode),
+    /// ReSTIR DI on the wavefront path (off = plain NEE ground truth).
+    SetRestirDi(bool),
 }
 
 pub enum PushGui {
@@ -84,6 +86,7 @@ pub struct GuiData {
     pub scene_error: Option<String>,
 
     pub render_mode: RenderMode,
+    pub restir_di: bool,
     pub user_paused: bool,
     pub sample_count: u32,
     /// Actual paused state on the render thread (user pause or minimized).
@@ -101,6 +104,7 @@ impl GuiData {
     pub fn new() -> Self {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
+            restir_di: true,
             ..Default::default()
         }
     }

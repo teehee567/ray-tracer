@@ -54,8 +54,11 @@ struct ShadowRay {            // 48 B
 [[vk::push_constant]] ConstantBuffer<PtPush> pt_push;
 struct PtPush {
     uint bounce;
-    uint flags;      // bit 0: ReSTIR DI at b == 0 (Phase 4; unused until then)
+    uint flags;      // PT_FLAG_* below
 };
+
+static const uint PT_FLAG_RESTIR_DI = 1;       // ReSTIR DI replaces NEE at b == 0
+static const uint PT_FLAG_HISTORY_VALID = 2;   // prev reservoirs/G-buffer usable
 
 // Append `payload` to queue `qid`, keeping groups_x == ceil(count/GROUP) so
 // the header doubles as the indirect dispatch args. idx % GROUP == 0 fires

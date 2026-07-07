@@ -37,16 +37,29 @@ float3 oct_decode(float2 e) {
     return normalize(n);
 }
 
+// Constant-index accessors: a runtime `gbuf_geom[parity]` would require the
+// storage-image-array dynamic-indexing device feature — branch instead.
+float4 gbuf_geom_read(uint parity, uint2 pixel) {
+    return parity == 0u ? gbuf_geom[0][pixel] : gbuf_geom[1][pixel];
+}
+
+void gbuf_geom_write(uint parity, uint2 pixel, float4 value) {
+    if (parity == 0u)
+        gbuf_geom[0][pixel] = value;
+    else
+        gbuf_geom[1][pixel] = value;
+}
+
 void gbuffer_write(uint2 pixel, uint frame, float3 pos, float t, float3 n,
                    float roughness, float3 albedo, uint mat_id) {
     gbuf_pos[pixel] = float4(pos, t);
-    gbuf_geom[frame & 1][pixel] = float4(oct_encode(n), t, roughness);
+    gbuf_geom_write(frame & 1, pixel, float4(oct_encode(n), t, roughness));
     aov_albedo[pixel] = float4(albedo, float(mat_id));
 }
 
 void gbuffer_write_miss(uint2 pixel, uint frame) {
     gbuf_pos[pixel] = float4(0, 0, 0, 0);
-    gbuf_geom[frame & 1][pixel] = float4(0, 0, 0, 0);
+    gbuf_geom_write(frame & 1, pixel, float4(0, 0, 0, 0));
     aov_albedo[pixel] = float4(0, 0, 0, 0);
 }
 
