@@ -30,7 +30,7 @@ pub enum ReloadRequest {
 
 /// Hot reload for the path tracer compute shader: watches `src/shaders`, runs
 /// the project's full shader build off-thread, then hands the newly generated
-/// `out/main.comp.spv` to the render thread. Compile errors go to the GUI. The
+/// `out/pt_mega.spv` to the render thread. Compile errors go to the GUI. The
 /// embedded SPIR-V from build time remains the startup pipeline; this only
 /// swaps it afterwards.
 pub struct ShaderReloader {
@@ -87,11 +87,11 @@ fn start_watcher(
         Duration::from_millis(300),
         move |result: DebounceEventResult| {
             let Ok(events) = result else { return };
-            // GLSL sources only; ignores the generated .spv files in `out`.
+            // Shader sources only; ignores the generated .spv files in `out`.
             let relevant = events.iter().any(|event| {
                 matches!(
                     event.path.extension().and_then(|ext| ext.to_str()),
-                    Some("comp" | "vert" | "frag" | "glsl")
+                    Some("comp" | "vert" | "frag" | "glsl" | "slang")
                 )
             });
             if relevant {
@@ -178,7 +178,7 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<Vec<u8>, String> {
         return Err(format!("{stdout}{stderr}"));
     }
 
-    let out_path = shader_dir.join("out/main.comp.spv");
+    let out_path = shader_dir.join("out/pt_mega.spv");
     let spv = fs::read(&out_path)
         .map_err(|err| format!("failed to read {}: {err}", out_path.display()))?;
 

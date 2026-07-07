@@ -1,11 +1,12 @@
-// Minimal megakernel path tracer — the clean Slang base for the BIGPLAN
-// wavefront rewrite. Deliberately simple but correct: Lambertian BSDF only,
-// with NEE + MIS, Russian roulette, progressive accumulation, filmic tonemap.
+// Megakernel path tracer on the shared BIGPLAN modules (milestone M-A).
+// OpenPBR Surface BSDF via the legacy-material adapter, NEE + MIS, Russian
+// roulette, progressive accumulation, filmic tonemap. The wavefront kernels
+// (raygen/intersect/shade/shadow/accumulate) run the exact same modules —
+// M-A exists so any wavefront diff is plumbing, not math (BIGPLAN §2.10).
 //
-// Dropped vs the old GLSL main.comp (returns with OpenPBR / wavefront):
-// Disney lobes, spec_trans transmission + Beer–Lambert interior hack
-// (spec_trans > 0.5 still passes shadow rays for parity), normal mapping,
-// metallic-roughness textures, SAMPLES inner loop, mesh_tests debug counter.
+// Compiled WITHOUT PT_LUTS: descriptor set 0 only (the host reflects a
+// single set), so layer-energy terms use the analytic fallbacks in
+// albedo_luts.slang instead of the baked tables the wavefront path uses.
 import layouts;
 import bindings;
 import rng;
@@ -14,6 +15,8 @@ import camera;
 import bvh;
 import lights;
 import tonemap;
+import openpbr;
+import surface;
 
 static const uint MAX_BOUNCES = 24;
 static const float EPS = 0.001;
@@ -22,8 +25,8 @@ float3 path_trace(Ray primary, inout uint rng_state) {
     float3 radiance = float3(0, 0, 0);
     float3 beta = float3(1, 1, 1); // path throughput
     // Solid-angle pdf of the BSDF sample that produced the current ray;
-    // 0 = "camera ray, no competing NEE estimator" MIS sentinel. The
-    // wavefront tracer will carry this in path_throughput.w (BIGPLAN §2.6).
+    // 0 = "camera/delta ray, no competing NEE estimator" MIS sentinel. The
+    // wavefront tracer carries this in path_throughput.w (BIGPLAN §2.6).
     float prev_pdf = 0.0;
 
     float3 ro = primary.origin;
@@ -37,66 +40,46 @@ float3 path_trace(Ray primary, inout uint rng_state) {
             break;
         }
 
-        // Reconstruct the surface from the compact hit (tri + barycentrics).
-        Triangle tri = triangles[hit.tri];
-        Material mat = materials[tri.material_idx];
-        float3 pos = ro + hit.t * rd;
-        float w0 = 1.0 - hit.bary.x - hit.bary.y;
+        SurfaceGeom g;
+        OpenPBRSurface s;
+        reconstruct_surface(hit.tri, hit.bary, ro, rd, hit.t, g, s);
 
-        float3 ns;
-        if (mat.shaded_smooth != 0) {
-            ns = normalize(tri.normals[0].xyz * w0
-                         + tri.normals[1].xyz * hit.bary.x
-                         + tri.normals[2].xyz * hit.bary.y);
-        } else {
-            ns = normalize(cross(tri.vertices[1].xyz - tri.vertices[0].xyz,
-                                 tri.vertices[2].xyz - tri.vertices[0].xyz));
-        }
-        float3 ffnormal = dot(ns, rd) <= 0.0 ? ns : -ns;
-
-        float2 uv = tri.uvs[0] * w0 + tri.uvs[1] * hit.bary.x + tri.uvs[2] * hit.bary.y;
-
-        float3 albedo = mat.base_color.rgb;
-        if (mat.base_color_tex != TEX_NONE)
-            albedo *= textures[NonUniformResourceIndex(mat.base_color_tex)].SampleLevel(uv, 0).rgb;
-
-        float3 emission = mat.emission.rgb;
-        if (mat.emission_tex != TEX_NONE)
-            emission *= textures[NonUniformResourceIndex(mat.emission_tex)].SampleLevel(uv, 0).rgb;
+        float3 wo = -rd;
+        float3 ffnormal = dot(g.n, rd) <= 0.0 ? g.n : -g.n;
 
         // Emitter hit, MIS-weighted against the NEE strategy below.
-        if (any(emission > 0.0)) {
+        float3 emitted = emitted_radiance(s, g, wo);
+        if (any(emitted > 0.0)) {
             float mis_w = 1.0;
             if (prev_pdf > 0.0) {
                 float l_pdf = light_pdf_for_hit(hit.tri, hit.t, rd);
                 if (l_pdf > 0.0)
                     mis_w = power_heuristic(prev_pdf, l_pdf);
             }
-            radiance += mis_w * beta * emission;
+            radiance += mis_w * beta * emitted;
         }
 
-        // Next-event estimation.
+        // Next-event estimation (transmissive NEE included: bsdf_eval scores
+        // light directions on either side of the surface).
         LightSample ls;
-        if (sample_lights(pos, rng_state, ls) && ls.pdf > 0.0) {
-            float cos_i = dot(ffnormal, ls.dir);
-            if (cos_i > 0.0) {
-                float3 f = albedo * INV_PI * cos_i; // Lambertian × cosθ
-                float bsdf_pdf = cos_i * INV_PI;
+        if (sample_lights(g.p, rng_state, ls) && ls.pdf > 0.0) {
+            float bsdf_pdf;
+            float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
+            if (any(f > 0.0)) {
                 float mis_w = ls.is_delta ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
-                if (!trace_occluded(pos + ffnormal * EPS, ls.dir, ls.dist - 2.0 * EPS))
+                float side = dot(ffnormal, ls.dir) >= 0.0 ? 1.0 : -1.0;
+                if (!trace_occluded(g.p + side * ffnormal * EPS, ls.dir, ls.dist - 2.0 * EPS))
                     radiance += beta * f * ls.radiance * mis_w / ls.pdf;
             }
         }
 
-        // Cosine-sampled Lambertian continuation: f/pdf collapses to albedo.
-        float3 t, b;
-        onb(ffnormal, t, b);
-        float3 local = sample_cosine_hemisphere(rand(rng_state), rand(rng_state));
-        if (local.z <= 0.0)
-            break;
-        float3 wi = to_world(t, b, ffnormal, local);
-        beta *= albedo;
-        prev_pdf = local.z * INV_PI;
+        // BSDF continuation.
+        BsdfSample bs = bsdf_sample(s, g, wo, rng_state);
+        if (bs.pdf <= 0.0 || all(bs.f <= 0.0)) {
+            break; // absorbed
+        }
+        beta *= bs.f / bs.pdf;
+        prev_pdf = bs.is_delta ? 0.0 : bs.pdf;
 
         // Russian roulette after bounce 2.
         if (bounce > 2) {
@@ -106,8 +89,12 @@ float3 path_trace(Ray primary, inout uint rng_state) {
             beta /= p;
         }
 
-        ro = pos + ffnormal * EPS;
-        rd = wi;
+        bool crosses = bs.event == EVENT_TRANSMIT_MEDIUM
+                    || bs.event == EVENT_TRANSMIT_SSS
+                    || bs.event == EVENT_PASSTHROUGH;
+        float3 offset_dir = crosses ? -ffnormal : ffnormal;
+        ro = g.p + offset_dir * EPS;
+        rd = bs.wi;
     }
 
     return radiance;

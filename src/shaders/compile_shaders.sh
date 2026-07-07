@@ -28,7 +28,17 @@ mkdir -p "$OUTPUT_DIR"
 # Slang path tracer (BIGPLAN Phase 0). SLANGC env var overrides the SDK copy.
 # -matrix-layout-column-major is mandatory: glam is column-major and without
 # it camera.rotation silently transposes.
+# PT_LUTS switches albedo_luts.slang to the baked set-1 LUTs; only the
+# wavefront shade kernel gets it — mega must stay descriptor-set-0-only.
 SLANGC="${SLANGC:-$VULKAN_SDK/bin/slangc}"
-"$SLANGC" ./src/shaders/pt/kernels/mega.slang -target spirv -profile spirv_1_5 -O2 \
-    -matrix-layout-column-major -I ./src/shaders/pt/modules \
-    -entry main -stage compute -o "$OUTPUT_DIR/pt_mega.spv"
+"$SLANGC" -v
+# plain string (word-split on use): shader_reload runs this via `sh`, which
+# may be dash — no bash arrays here
+SLANG_FLAGS="-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major -I ./src/shaders/pt/modules -I ./src/shaders/pt/modules/bsdf -entry main -stage compute"
+"$SLANGC" ./src/shaders/pt/kernels/mega.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_mega.spv"
+"$SLANGC" ./src/shaders/pt/kernels/raygen.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_raygen.spv"
+"$SLANGC" ./src/shaders/pt/kernels/intersect.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_intersect.spv"
+"$SLANGC" ./src/shaders/pt/kernels/shade.slang $SLANG_FLAGS -DPT_LUTS -o "$OUTPUT_DIR/pt_shade.spv"
+"$SLANGC" ./src/shaders/pt/kernels/shadow.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_shadow.spv"
+"$SLANGC" ./src/shaders/pt/kernels/accumulate.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_accumulate.spv"
+"$SLANGC" ./src/shaders/pt/kernels/lut_bake.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_lut_bake.spv"

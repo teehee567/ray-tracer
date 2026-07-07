@@ -4,8 +4,6 @@
 import layouts;
 import bindings;
 
-static const float INF = 1e30;
-static const uint INVALID_INDEX = 0xFFFFFFFFu;
 static const uint MAX_BVH_DEPTH = 64;
 static const float T_MIN = 1e-4; // = old main.comp EPSILON
 

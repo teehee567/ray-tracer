@@ -1,0 +1,81 @@
+// Wavefront working set: descriptor set 1 declarations + queue mechanics
+// (BIGPLAN §2.2, §2.3). Only the wavefront kernels import this module — the
+// megakernel must stay descriptor-set-0-only.
+//
+// Path state is SoA, indexed by slot == pixel == y*W + x, forever (design
+// invariant #1). Queues carry uint path indices; at most one continuation
+// and one shadow ray per path per bounce, so every queue's capacity is
+// exactly pixel_count and there is no overflow handling anywhere.
+//
+// Host touchpoints (§2.9): buffers/images for bindings 0–9 and 13 (all
+// resolution-sized, reallocated on resize), headers buffer with usage
+// STORAGE | INDIRECT | TRANSFER_DST, per-bounce vkCmdFillBuffer resets,
+// vkCmdDispatchIndirect fed from the headers, and a push-constant range for
+// the per-bounce index.
+
+static const uint GROUP = 128; // 64 would exceed 65535 groups at 4K (§2.3)
+
+static const uint QUEUE_A = 0;
+static const uint QUEUE_B = 1;
+static const uint QUEUE_SHADOW = 2;
+
+struct QueueHeader {          // 16 B — first 12 B are a valid VkDispatchIndirectCommand
+    uint groups_x;            // ceil(count / GROUP); consumed by vkCmdDispatchIndirect
+    uint groups_y;            // always 1
+    uint groups_z;            // always 1
+    uint count;               // number of valid entries; the source of truth
+};
+
+struct ShadowRay {            // 48 B
+    float3 origin;
+    float t_max;
+    float3 dir;
+    uint pixel;               // pixel to credit on visibility
+    float3 contribution;      // FULLY premultiplied: beta * f * Le * mis_w / pdf_light
+    float _pad;
+};
+
+// path SoA (§2.2)
+[[vk::binding(0, 1)]] RWStructuredBuffer<float4> path_origin;     // .xyz origin
+[[vk::binding(1, 1)]] RWStructuredBuffer<float4> path_dir;        // .xyz direction
+[[vk::binding(2, 1)]] RWStructuredBuffer<float4> path_throughput; // .xyz beta, .w prev BSDF pdf (MIS carrier; 0 = camera/delta sentinel)
+[[vk::binding(3, 1)]] RWStructuredBuffer<float4> path_radiance;   // .xyz L for this pixel this frame
+[[vk::binding(4, 1)]] RWStructuredBuffer<uint> path_rng;          // PCG state (§2.7)
+[[vk::binding(5, 1)]] RWStructuredBuffer<float4> path_hit;        // (t, bary_u, bary_v, asfloat(tri)); tri == 0xFFFFFFFF => miss
+[[vk::binding(6, 1)]] RWStructuredBuffer<uint> ray_queue_a;
+[[vk::binding(7, 1)]] RWStructuredBuffer<uint> ray_queue_b;
+[[vk::binding(8, 1)]] RWStructuredBuffer<ShadowRay> shadow_queue;
+[[vk::binding(9, 1)]] RWStructuredBuffer<QueueHeader> queue_headers; // [3]: A, B, shadow
+[[vk::binding(13, 1)]] RWStructuredBuffer<uint> path_media;       // mat:20 | inside:1 | hero:2 | walk:6 | _:3
+
+// Per-bounce index, pushed by the host on the shade/intersect dispatches
+// (§2.6 "b source"). One shared pipeline layout across all pt kernels.
+[[vk::push_constant]] ConstantBuffer<PtPush> pt_push;
+struct PtPush {
+    uint bounce;
+};
+
+// Append `payload` to queue `qid`, keeping groups_x == ceil(count/GROUP) so
+// the header doubles as the indirect dispatch args. idx % GROUP == 0 fires
+// at 0, 128, 256, … — exactly ceil times, no finalize pass needed.
+uint queue_push(uint qid, RWStructuredBuffer<uint> queue, uint payload) {
+    uint idx;
+    InterlockedAdd(queue_headers[qid].count, 1u, idx);
+    queue[idx] = payload;
+    if ((idx % GROUP) == 0u)
+        InterlockedAdd(queue_headers[qid].groups_x, 1u);
+    return idx;
+}
+
+void shadow_push(ShadowRay r) {
+    uint idx;
+    InterlockedAdd(queue_headers[QUEUE_SHADOW].count, 1u, idx);
+    shadow_queue[idx] = r;
+    if ((idx % GROUP) == 0u)
+        InterlockedAdd(queue_headers[QUEUE_SHADOW].groups_x, 1u);
+}
+
+// Read entry `idx` of the bounce's consumer queue (A on even bounces).
+uint queue_read(uint parity, uint idx) {
+    return parity == 0u ? ray_queue_a[idx] : ray_queue_b[idx];
+}

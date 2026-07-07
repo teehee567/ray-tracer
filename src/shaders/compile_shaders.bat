@@ -24,5 +24,15 @@ if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 :: Slang path tracer (BIGPLAN Phase 0). SLANGC env var overrides the SDK copy.
 :: -matrix-layout-column-major is mandatory: glam is column-major and without
 :: it camera.rotation silently transposes.
+:: PT_LUTS switches albedo_luts.slang to the baked set-1 LUTs; only the
+:: wavefront shade kernel gets it — mega must stay descriptor-set-0-only.
 if "%SLANGC%"=="" set SLANGC=%VULKAN_SDK%\Bin\slangc.exe
-"%SLANGC%" .\src\shaders\pt\kernels\mega.slang -target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major -I .\src\shaders\pt\modules -entry main -stage compute -o "%OUTPUT_DIR%\pt_mega.spv" || exit /b 1
+"%SLANGC%" -v
+set SLANG_FLAGS=-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major -I .\src\shaders\pt\modules -I .\src\shaders\pt\modules\bsdf -entry main -stage compute
+"%SLANGC%" .\src\shaders\pt\kernels\mega.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_mega.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\raygen.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_raygen.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\intersect.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_intersect.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\shade.slang %SLANG_FLAGS% -DPT_LUTS -o "%OUTPUT_DIR%\pt_shade.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\shadow.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_shadow.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\accumulate.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_accumulate.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\lut_bake.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_lut_bake.spv" || exit /b 1

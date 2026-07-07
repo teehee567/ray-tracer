@@ -5,6 +5,8 @@
 
 static const uint TEX_NONE = 0xFFFFFFFFu;
 static const int LIGHT_POINT = 0;
+static const uint INVALID_INDEX = 0xFFFFFFFFu; // path_hit / Hit miss sentinel
+static const float INF = 1e30;
 
 struct BvhNode {                // 32 B; amt != 0 => leaf (idx = first tri, amt = count),
     float3 bmin;                //       amt == 0 => children at idx, idx + 1
