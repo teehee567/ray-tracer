@@ -257,10 +257,11 @@ pub unsafe fn cmd_transition_image_layout(
     Ok(())
 }
 
-/// Upload RGBA8 pixels into `image` via a staging buffer, leaving it
+/// Upload pixels into `image` via a staging buffer, leaving it
 /// SHADER_READ_ONLY_OPTIMAL. For layered images (e.g. cubemaps) `pixels`
-/// holds all layers contiguously. `old_layout` is UNDEFINED for freshly
-/// created images, or the image's current layout for updates.
+/// holds all layers contiguously; `pixels` must be exactly `layer_count`
+/// layers of `size` texels in the image's format. `old_layout` is UNDEFINED
+/// for freshly created images, or the image's current layout for updates.
 pub unsafe fn upload_pixels(
     ctx: &VulkanContext,
     image: vk::Image,
@@ -287,7 +288,7 @@ pub unsafe fn upload_pixels(
             layer_count,
         )?;
 
-        let layer_size = (size[0] * size[1] * 4) as u64;
+        let layer_size = pixels.len() as u64 / layer_count as u64;
         let regions: Vec<_> = (0..layer_count)
             .map(|layer| {
                 vk::BufferImageCopy::builder()

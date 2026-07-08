@@ -32,7 +32,7 @@ use crate::{
     SceneComponents, Triangle,
 };
 
-use super::{Scene, TextureData, TextureFormat};
+use super::{f32_to_f16_bits, Scene, TextureData, TextureFormat};
 
 /// UVs are authored bottom-left (Maya/FBX) but sampled top-left (Vulkan/DDS),
 /// so V is flipped on load.
@@ -681,12 +681,10 @@ fn extract_call_arg(line: &str, func: &str) -> Option<String> {
     Some(rest[start + 1..end].to_string())
 }
 
-/// Bake an equirectangular HDR into a low-res RGBA8 cubemap for the skybox.
+/// Bake an equirectangular HDR into a low-res RGBA16F cubemap for the skybox.
 ///
-/// This is an LDR approximation (the skybox binding is an 8-bit sRGB cube):
-/// radiance is scaled by the env-map intensity, Reinhard tone-mapped and
-/// sRGB-encoded. True HDR image-based lighting would need a float cube and is
-/// left as future work.
+/// Radiance is scaled by the env-map intensity and kept linear, so the full
+/// HDR range survives into the shader.
 fn load_env_cubemap(env: &EnvMapSpec) -> Result<TextureData> {
     const FACE: u32 = 256;
 
@@ -716,7 +714,7 @@ fn load_env_cubemap(env: &EnvMapSpec) -> Result<TextureData> {
         }
     };
 
-    let mut pixels = Vec::with_capacity(6 * (FACE * FACE) as usize * 4);
+    let mut pixels = Vec::with_capacity(6 * (FACE * FACE) as usize * 8);
     for face in 0..6usize {
         for y in 0..FACE {
             for x in 0..FACE {
@@ -725,10 +723,9 @@ fn load_env_cubemap(env: &EnvMapSpec) -> Result<TextureData> {
                 let c = sample(face_dir(face, s, t));
                 for ch in 0..3 {
                     let lit = (c[ch] * env.intensity).max(0.0);
-                    let tone = lit / (1.0 + lit); // Reinhard
-                    pixels.push((linear_to_srgb(tone) * 255.0 + 0.5) as u8);
+                    pixels.extend_from_slice(&f32_to_f16_bits(lit).to_le_bytes());
                 }
-                pixels.push(255);
+                pixels.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
             }
         }
     }
@@ -736,15 +733,7 @@ fn load_env_cubemap(env: &EnvMapSpec) -> Result<TextureData> {
     Ok(TextureData {
         width: FACE,
         height: FACE,
-        format: TextureFormat::R8G8B8A8,
+        format: TextureFormat::R16G16B16A16F,
         pixels,
     })
-}
-
-fn linear_to_srgb(x: f32) -> f32 {
-    if x <= 0.003_130_8 {
-        12.92 * x
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
 }

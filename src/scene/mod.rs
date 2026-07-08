@@ -38,6 +38,32 @@ pub enum TextureFormat {
     R8G8B8A8,
     B8G8R8,
     B8G8R8A8,
+    /// Linear HDR, 4 x IEEE binary16 per pixel.
+    R16G16B16A16F,
+}
+
+/// Convert a non-negative finite radiance value to IEEE binary16 bits.
+/// Values above the f16 maximum clamp to it; subnormals flush to zero.
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    const F16_MAX: f32 = 65504.0;
+    let v = if value.is_finite() {
+        value.clamp(0.0, F16_MAX)
+    } else if value > 0.0 {
+        F16_MAX
+    } else {
+        0.0
+    };
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    if exp < -14 {
+        return 0;
+    }
+    let mantissa = bits & 0x007f_ffff;
+    let mut half = (((exp + 15) as u16) << 10) | (mantissa >> 13) as u16;
+    if mantissa & 0x1000 != 0 {
+        half += 1; // round to nearest; a carry into the exponent is still correct
+    }
+    half
 }
 
 #[derive(Clone, Debug)]
@@ -50,18 +76,14 @@ pub struct TextureData {
 
 impl Default for TextureData {
     fn default() -> Self {
+        // 1x1 white (f16 1.0) on all six cube faces.
         Self {
             width: 1,
             height: 1,
-            format: TextureFormat::R8G8B8A8,
-            pixels: vec![
-                255, 255, 255, 255, // Right face (+X)
-                255, 255, 255, 255, // Left face (-X)
-                255, 255, 255, 255, // Top face (+Y)
-                255, 255, 255, 255, // Bottom face (-Y)
-                255, 255, 255, 255, // Front face (+Z)
-                255, 255, 255, 255, // Back face (-Z)
-            ],
+            format: TextureFormat::R16G16B16A16F,
+            pixels: 0x3C00u16
+                .to_le_bytes()
+                .repeat(6 * 4),
         }
     }
 }
@@ -319,11 +341,21 @@ impl Scene {
             combined_pixels.extend_from_slice(&img_rgba.into_raw());
         }
 
+        // The skybox binding is RGBA16F linear, so decode sRGB on the CPU.
+        let mut pixels = Vec::with_capacity(combined_pixels.len() * 2);
+        for px in combined_pixels.chunks_exact(4) {
+            for ch in 0..3 {
+                let linear = srgb_to_linear(px[ch] as f32 / 255.0);
+                pixels.extend_from_slice(&f32_to_f16_bits(linear).to_le_bytes());
+            }
+            pixels.extend_from_slice(&f32_to_f16_bits(px[3] as f32 / 255.0).to_le_bytes());
+        }
+
         Ok(TextureData {
             width,
             height,
-            format: TextureFormat::R8G8B8A8,
-            pixels: combined_pixels,
+            format: TextureFormat::R16G16B16A16F,
+            pixels,
         })
     }
 }
@@ -333,5 +365,34 @@ fn srgb_to_linear(x: f32) -> f32 {
         x / 12.92
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::f32_to_f16_bits;
+
+    #[test]
+    fn f16_conversion() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_bits(2.0), 0x4000);
+        assert_eq!(f32_to_f16_bits(65504.0), 0x7BFF); // f16 max
+        assert_eq!(f32_to_f16_bits(1e9), 0x7BFF); // clamps, never inf
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7BFF);
+        assert_eq!(f32_to_f16_bits(f32::NAN), 0x0000);
+        assert_eq!(f32_to_f16_bits(-3.0), 0x0000); // radiance is non-negative
+        assert_eq!(f32_to_f16_bits(1e-8), 0x0000); // subnormal flushes to zero
+
+        // Round-trip error stays within half-precision ULP for HDR-ish values.
+        for &v in &[0.001, 0.123, 1.7, 42.0, 900.0, 20000.0] {
+            let bits = f32_to_f16_bits(v);
+            let exp = ((bits >> 10) & 0x1f) as i32 - 15;
+            let man = (bits & 0x3ff) as f32 / 1024.0;
+            let back = (1.0 + man) * (exp as f32).exp2();
+            let ulp = (exp as f32).exp2() / 1024.0;
+            assert!((back - v).abs() <= ulp, "{v} -> {back}");
+        }
     }
 }

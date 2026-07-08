@@ -171,6 +171,8 @@ impl PathTracer {
             &TextureDesc {
                 width: skybox_data.width,
                 height: skybox_data.height,
+                // Every loader bakes the skybox to linear RGBA16F.
+                format: vk::Format::R16G16B16A16_SFLOAT,
                 layer_count: 6,
                 flags: vk::ImageCreateFlags::CUBE_COMPATIBLE,
                 view_type: vk::ImageViewType::CUBE,

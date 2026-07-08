@@ -13,7 +13,7 @@ use crate::{
     Triangle,
 };
 
-use super::{Scene, TextureData, TextureFormat};
+use super::{f32_to_f16_bits, Scene, TextureData, TextureFormat};
 
 impl Scene {
     pub fn from_mitsuba_xml(path: &str) -> Result<Self> {
@@ -60,6 +60,15 @@ impl Scene {
                 &mut components,
                 &mut bounds,
             )?;
+        }
+        if let Some(envmap) = scene_node
+            .children_named("emitter")
+            .find(|node| node.attr("type") == Some("envmap"))
+        {
+            match load_env_cubemap(scene_dir, envmap) {
+                Ok(skybox) => components.skybox = skybox,
+                Err(e) => eprintln!("  environment map failed: {e:#}"),
+            }
         }
         components.textures = texture_loader.decode_all();
 
@@ -723,6 +732,68 @@ fn load_texture_file(path: &Path) -> Result<TextureData> {
         height,
         format: TextureFormat::R8G8B8A8,
         pixels: rgba.into_raw(),
+    })
+}
+
+fn load_env_cubemap(scene_dir: &Path, emitter: &XmlNode) -> Result<TextureData> {
+    const FACE: u32 = 256;
+
+    let filename = emitter
+        .property_value("string", "filename")
+        .ok_or_else(|| anyhow!("envmap emitter is missing filename"))?;
+    let path = resolve_texture(scene_dir, filename)
+        .ok_or_else(|| anyhow!("failed to resolve envmap texture `{filename}`"))?;
+    let scale = emitter
+        .property_value("float", "scale")
+        .and_then(parse_f32)
+        .unwrap_or(1.0);
+
+    let hdr = image::open(&path)
+        .with_context(|| format!("open {}", path.display()))?
+        .to_rgb32f();
+    let (hw, hh) = hdr.dimensions();
+
+    let sample = |dir: Vec3| -> [f32; 3] {
+        let d = dir.normalize_or_zero();
+        let u = 0.5 + d.z.atan2(d.x) / std::f32::consts::TAU;
+        let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
+        let x = ((u * hw as f32) as u32).min(hw - 1);
+        let y = ((v * hh as f32) as u32).min(hh - 1);
+        hdr.get_pixel(x, y).0
+    };
+
+    let face_dir = |face: usize, s: f32, t: f32| -> Vec3 {
+        match face {
+            0 => Vec3::new(1.0, -t, -s),
+            1 => Vec3::new(-1.0, -t, s),
+            2 => Vec3::new(s, 1.0, t),
+            3 => Vec3::new(s, -1.0, -t),
+            4 => Vec3::new(s, -t, 1.0),
+            _ => Vec3::new(-s, -t, -1.0),
+        }
+    };
+
+    let mut pixels = Vec::with_capacity(6 * (FACE * FACE) as usize * 8);
+    for face in 0..6usize {
+        for y in 0..FACE {
+            for x in 0..FACE {
+                let s = (x as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
+                let t = (y as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
+                let c = sample(face_dir(face, s, t));
+                for ch in 0..3 {
+                    let lit = (c[ch] * scale).max(0.0);
+                    pixels.extend_from_slice(&f32_to_f16_bits(lit).to_le_bytes());
+                }
+                pixels.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+            }
+        }
+    }
+
+    Ok(TextureData {
+        width: FACE,
+        height: FACE,
+        format: TextureFormat::R16G16B16A16F,
+        pixels,
     })
 }
 
