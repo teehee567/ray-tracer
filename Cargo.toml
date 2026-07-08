@@ -16,6 +16,7 @@ glam = { version = "0.33", features = ["serde"] }
 gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_specular", "KHR_materials_transmission", "KHR_texture_transform", "extensions"] }
 image = "0.25"
 image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
+libloading = "0.8"
 log = "0.4"
 notify = "8.2.0"
 notify-debouncer-mini = "0.7.0"

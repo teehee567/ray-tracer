@@ -12,6 +12,18 @@ pub struct SaveImage {
     height: u32,
 }
 
+/// Relative save paths resolve against the executable's directory.
+pub fn resolve_output_path(path: PathBuf) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let exe_dir = env::current_exe()?
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
+        .to_path_buf();
+    Ok(exe_dir.join(path))
+}
+
 impl SaveImage {
     pub unsafe fn new(ctx: &VulkanContext, width: u32, height: u32) -> Result<Self> {
         let size = 4_u64 * u64::from(width) * u64::from(height);
@@ -25,15 +37,7 @@ impl SaveImage {
     }
 
     pub unsafe fn save_frame(&self, ctx: &VulkanContext, path: PathBuf) -> Result<()> {
-        let path = if path.is_absolute() {
-            path
-        } else {
-            let exe_dir = env::current_exe()?
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("executable has no parent directory"))?
-                .to_path_buf();
-            exe_dir.join(path)
-        };
+        let path = resolve_output_path(path)?;
 
         let size = self.buffer.size;
         let mapped =

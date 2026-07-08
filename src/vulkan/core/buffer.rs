@@ -131,6 +131,17 @@ impl Buffer {
         })
     }
 
+    /// host visible: borrow the first `len` bytes of the persistent mapping
+    pub unsafe fn read_bytes(&self, len: usize) -> Result<&[u8]> {
+        if self.mapped.is_null() {
+            return Err(anyhow!("buffer is not host mapped"));
+        }
+        if len as u64 > self.size {
+            return Err(anyhow!("read past end of buffer"));
+        }
+        Ok(std::slice::from_raw_parts(self.mapped.cast::<u8>(), len))
+    }
+
     /// recreats buffer if lower than needed
     pub unsafe fn ensure_capacity(
         &mut self,

@@ -1,9 +1,10 @@
 // G-buffer / AOVs (BIGPLAN M-D, §3.15): octahedral normal codec and the
-// set-1 storage images. Written at the primary hit — by restir_di_temporal
-// when ReSTIR runs (it owns the frame's first look at the surface), or by
-// shade at b == 0 when compiled with PT_GBUF (denoiser/debug-view path).
+// set-1 storage images. gbuf_pos/gbuf_geom are written at the primary hit by
+// restir_di_temporal (it owns the frame's first look at the surface); the two
+// denoiser AOVs (aov_albedo, aov_normal) are written by shade at b == 0 so
+// they exist with or without ReSTIR.
 //
-// Host touchpoints: three rgba images at set 1 bindings 10–12 (gbuf_geom is
+// Host touchpoints: rgba images at set 1 bindings 10–12 and 16 (gbuf_geom is
 // an arrayed binding of 2 for the temporal ping-pong), resolution-sized,
 // GENERAL layout, reallocated on resize. Ping-pong parity = frame & 1.
 
@@ -14,6 +15,9 @@
 [[vk::binding(11, 1)]] [format("rgba32f")] RWTexture2D<float4> gbuf_geom[2];
 // aov_albedo: rgb = (1-M)*rho + M*F0 (denoiser-standard), w = material id
 [[vk::binding(12, 1)]] [format("rgba16f")] RWTexture2D<float4> aov_albedo;
+// aov_normal: xyz = front-facing shading normal at the primary hit (world
+// space, unit; 0 on miss — OIDN convention), w unused
+[[vk::binding(16, 1)]] [format("rgba16f")] RWTexture2D<float4> aov_normal;
 
 // Octahedral encode/decode over [-1, 1]^2 (Meyer et al. / survey standard).
 float2 oct_encode(float3 n) {

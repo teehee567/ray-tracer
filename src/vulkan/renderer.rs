@@ -14,6 +14,7 @@ use crate::gui::{self, PushGui, PushRender, RenderMode};
 use crate::scene::Scene;
 use crate::types::{AUVec2, AVec2, Au32, viewport_uv};
 use crate::vulkan::heatmap_renderer::HeatmapRenderer;
+use crate::vulkan::utils::denoise_save::{DenoiseInputs, save_frame_denoised};
 use crate::vulkan::utils::save_frame::SaveImage;
 
 use super::constants::OFFSCREEN_FRAME_COUNT;
@@ -353,7 +354,7 @@ impl VulkanRenderer {
 
         self.present_rate.tick();
 
-        let mut save_request = None;
+        let mut save_request: Option<(std::path::PathBuf, bool)> = None;
         for command in commands {
             match command {
                 PushRender::SetHeatmapBand { low, high } => self.heatmap_band = (*low, *high),
@@ -364,9 +365,16 @@ impl VulkanRenderer {
                     // exactly (documented ReSTIR bias stance)
                     self.reset_accumulator();
                 }
-                PushRender::SaveFrame(path) => save_request = Some(path.clone()),
+                PushRender::SaveFrame { path, denoise } => {
+                    save_request = Some((path.clone(), *denoise));
+                }
             }
         }
+
+        // The denoised path reads the HDR accumulator + wavefront AOVs after
+        // the frame; other modes (or denoise off) keep the framebuffer copy.
+        let denoised_save = matches!(&save_request, Some((_, true)))
+            && self.render_mode == RenderMode::PathTracer;
 
         if let Some(frame) = gui_frame.as_deref() {
             self.gui.update(&self.ctx, self.swapchain.extent, frame)?;
@@ -399,7 +407,7 @@ impl VulkanRenderer {
             vk::CommandBufferResetFlags::empty(),
         )?;
 
-        let save_image_buffer = if save_request.is_some() {
+        let save_image_buffer = if save_request.is_some() && !denoised_save {
             Some(SaveImage::new(&self.ctx, render_extent.x, render_extent.y)?)
         } else {
             None
@@ -464,8 +472,8 @@ impl VulkanRenderer {
 
         if let Some(mut staging) = save_image_buffer {
             device.wait_for_fences(&[self.sync.present_fence], true, u64::MAX)?;
-            if let Some(path) = save_request {
-                let _ = staging.save_frame(&self.ctx, path);
+            if let Some((path, _)) = &save_request {
+                let _ = staging.save_frame(&self.ctx, path.clone());
             }
             staging.destroy(&self.ctx.device);
         }
@@ -486,7 +494,36 @@ impl VulkanRenderer {
             return Err(anyhow!(e));
         }
 
+        if denoised_save {
+            if let Some((path, _)) = save_request {
+                if let Err(e) = self.save_frame_denoised(path) {
+                    log::error!("denoised frame save failed: {e}");
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    /// Save the current frame through OIDN: idle the device (a save click can
+    /// afford the hitch, and the accumulator/AOVs are single-instance across
+    /// frames in flight), read back HDR color + albedo + normal, denoise,
+    /// tonemap on the CPU (exact filmic parity) and write the PNG.
+    unsafe fn save_frame_denoised(&mut self, path: std::path::PathBuf) -> Result<()> {
+        self.ctx.device.device_wait_idle()?;
+        let size = self.path_tracer.render_size();
+        let (aov_albedo, aov_normal) = self.path_tracer.aov_images();
+        save_frame_denoised(
+            &self.ctx,
+            &DenoiseInputs {
+                accumulator: &self.path_tracer.accumulator,
+                aov_albedo,
+                aov_normal,
+            },
+            size.x,
+            size.y,
+            path,
+        )
     }
 
     unsafe fn update_uniform_buffer(&mut self, frame_index: usize) -> Result<()> {

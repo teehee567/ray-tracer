@@ -321,6 +321,12 @@ impl PathTracer {
         UVec2::new(self.accumulator.width, self.accumulator.height)
     }
 
+    /// Denoiser AOV images (albedo, normal) from the wavefront path; written
+    /// by shade at bounce 0, so valid in wavefront mode with or without ReSTIR.
+    pub fn aov_images(&self) -> (&Image, &Image) {
+        self.wavefront.aov_images()
+    }
+
     /// Prev-camera pose for ReSTIR temporal reprojection; written alongside
     /// the camera UBO for the same frame slot.
     pub unsafe fn write_restir_camera(

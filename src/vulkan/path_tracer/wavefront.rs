@@ -188,6 +188,7 @@ struct RestirResources {
     gbuf_pos: Image,       // set 1 binding 10
     gbuf_geom: [Image; 2], // set 1 binding 11 (temporal ping-pong)
     aov_albedo: Image,     // set 1 binding 12
+    aov_normal: Image,     // set 1 binding 16
 }
 
 impl RestirResources {
@@ -206,27 +207,37 @@ impl RestirResources {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let gbuf = |format: vk::Format| -> Result<Image> {
+        let gbuf = |format: vk::Format, usage: vk::ImageUsageFlags| -> Result<Image> {
             Image::new_2d(
                 ctx,
                 &ImageDesc {
                     width: extent.width.max(1),
                     height: extent.height.max(1),
                     format,
-                    usage: vk::ImageUsageFlags::STORAGE,
+                    usage,
                     ..Default::default()
                 },
             )
         };
-        let gbuf_pos = gbuf(vk::Format::R32G32B32A32_SFLOAT)?;
+        let storage_img = vk::ImageUsageFlags::STORAGE;
+        // the AOVs are read back at save time for the denoiser
+        let aov_usage = storage_img | vk::ImageUsageFlags::TRANSFER_SRC;
+        let gbuf_pos = gbuf(vk::Format::R32G32B32A32_SFLOAT, storage_img)?;
         let gbuf_geom = [
-            gbuf(vk::Format::R32G32B32A32_SFLOAT)?,
-            gbuf(vk::Format::R32G32B32A32_SFLOAT)?,
+            gbuf(vk::Format::R32G32B32A32_SFLOAT, storage_img)?,
+            gbuf(vk::Format::R32G32B32A32_SFLOAT, storage_img)?,
         ];
-        let aov_albedo = gbuf(vk::Format::R16G16B16A16_SFLOAT)?;
+        let aov_albedo = gbuf(vk::Format::R16G16B16A16_SFLOAT, aov_usage)?;
+        let aov_normal = gbuf(vk::Format::R16G16B16A16_SFLOAT, aov_usage)?;
 
         with_single_time(&ctx.device, ctx.command_pool, ctx.compute_queue, |cb| {
-            for image in [&gbuf_pos, &gbuf_geom[0], &gbuf_geom[1], &aov_albedo] {
+            for image in [
+                &gbuf_pos,
+                &gbuf_geom[0],
+                &gbuf_geom[1],
+                &aov_albedo,
+                &aov_normal,
+            ] {
                 cmd_transition_image_layout(
                     &ctx.device,
                     cb,
@@ -246,6 +257,7 @@ impl RestirResources {
             gbuf_pos,
             gbuf_geom,
             aov_albedo,
+            aov_normal,
         })
     }
 
@@ -260,6 +272,7 @@ impl RestirResources {
             image.destroy(device);
         }
         self.aov_albedo.destroy(device);
+        self.aov_normal.destroy(device);
     }
 }
 
@@ -429,6 +442,12 @@ impl Wavefront {
         Ok(wavefront)
     }
 
+    /// Denoiser AOV images (albedo, normal) — rgba16f, GENERAL layout,
+    /// TRANSFER_SRC-capable, written by shade at bounce 0.
+    pub fn aov_images(&self) -> (&Image, &Image) {
+        (&self.restir.aov_albedo, &self.restir.aov_normal)
+    }
+
     /// Host-side prev-camera write for ReSTIR reprojection; call alongside
     /// the camera UBO update (the slot's fence has signaled).
     pub unsafe fn write_restir_camera(
@@ -474,6 +493,7 @@ impl Wavefront {
             image_info(null_sampler, self.restir.gbuf_geom[1].view, general),
         ];
         let aov_albedo = [image_info(null_sampler, self.restir.aov_albedo.view, general)];
+        let aov_normal = [image_info(null_sampler, self.restir.aov_normal.view, general)];
 
         let ty = vk::DescriptorType::STORAGE_BUFFER;
         let combined = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
@@ -495,6 +515,7 @@ impl Wavefront {
             buffer_write(self.set1, 13, ty, &media),
             image_write(self.set1, 14, combined, &e_ggx_sampled),
             image_write(self.set1, 15, combined, &dielec_sampled),
+            image_write(self.set1, 16, storage_img, &aov_normal),
             image_write(self.set1, 17, storage_img, &e_ggx_storage),
             image_write(self.set1, 18, storage_img, &dielec_storage),
         ];

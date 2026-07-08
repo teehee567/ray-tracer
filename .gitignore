@@ -27,3 +27,6 @@ Cargo.lock
 /src/shaders/out/
 
 /scenes/
+
+# OIDN runtime DLLs (dropped into oidn/ from the official release)
+/oidn/*.dll

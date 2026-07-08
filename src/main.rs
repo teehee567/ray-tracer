@@ -17,6 +17,7 @@ use winit::window::{Window, WindowId};
 #[allow(dead_code)]
 mod accelerators;
 mod app;
+mod denoise;
 mod fps_counter;
 mod gui;
 mod scene;

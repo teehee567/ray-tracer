@@ -22,6 +22,7 @@ import surface;
 import openpbr;
 import medium;
 import sss;
+import gbuffer;
 #ifdef PT_RESTIR
 import reservoir;
 #endif
@@ -123,6 +124,12 @@ void main(uint3 tid: SV_DispatchThreadID) {
 
     // --- 1. miss -> environment, path dies ------------------------------------
     if (missed) {
+        if (bounce == 0u) {
+            // denoiser AOVs for environment pixels: albedo 1, no normal
+            uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
+            aov_albedo[pixel] = float4(1, 1, 1, 0);
+            aov_normal[pixel] = float4(0, 0, 0, 0);
+        }
         store_radiance(slot, beta * skybox.SampleLevel(rd, 0).rgb);
         path_rng[slot] = rng_state;
         return;
@@ -149,6 +156,14 @@ void main(uint3 tid: SV_DispatchThreadID) {
 
     float3 wo = -rd;
     float3 ffnormal = dot(g.n, rd) <= 0.0 ? g.n : -g.n;
+
+    // --- 2.5 denoiser AOVs at b == 0 (M-D) — every primary hit lands here,
+    // hit or ReSTIR, so OIDN aux inputs exist in all wavefront configurations
+    if (bounce == 0u) {
+        uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
+        aov_albedo[pixel] = float4(s.base_color, float(triangles[tri_idx].material_idx));
+        aov_normal[pixel] = float4(ffnormal, 0);
+    }
 
     // --- 3. emitter hit, MIS-weighted against NEE -----------------------------
     float3 emitted = emitted_radiance(s, g, wo);
@@ -270,6 +285,4 @@ void main(uint3 tid: SV_DispatchThreadID) {
     path_media[slot] = media;
     path_rng[slot] = rng_state;
     queue_push_parity(nxt_parity, slot);
-
-    // --- 8. AOVs at b == 0 (M-D) — G-buffer bindings 10–12 land with ReSTIR ----
 }

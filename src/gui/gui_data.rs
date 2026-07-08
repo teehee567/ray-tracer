@@ -31,7 +31,11 @@ impl RenderMode {
 
 #[derive(Clone, Debug)]
 pub enum PushRender {
-    SaveFrame(PathBuf),
+    SaveFrame {
+        path: PathBuf,
+        /// Run OIDN (albedo + normal guided) before writing the file.
+        denoise: bool,
+    },
     SetHeatmapBand {
         low: u32,
         high: u32,
@@ -81,6 +85,8 @@ pub struct GuiData {
     pub compositor_ms: f64,
 
     pub save_file_path: String,
+    /// OIDN denoise (albedo + normal guided) when saving a frame.
+    pub denoise_on_save: bool,
     pub perf_history: PerfHistory,
 
     /// Last shader compile/reload error; cleared by a successful reload.
@@ -108,6 +114,7 @@ impl GuiData {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
             restir_di: false,
+            denoise_on_save: true,
             ..Default::default()
         }
     }

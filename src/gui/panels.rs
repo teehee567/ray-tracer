@@ -101,10 +101,17 @@ impl GuiPanels {
 
                     ui.text_edit_singleline(&mut gui_data.save_file_path);
 
+                    ui.checkbox(&mut gui_data.denoise_on_save, "Denoise (OIDN)")
+                        .on_hover_text(
+                            "Denoise the saved frame with Open Image Denoise, \
+                             guided by the albedo + normal AOVs",
+                        );
+
                     if ui.button("Save Current Frame").clicked() {
-                        let _ = self.send(PushRender::SaveFrame(PathBuf::from(
-                            &gui_data.save_file_path,
-                        )));
+                        let _ = self.send(PushRender::SaveFrame {
+                            path: PathBuf::from(&gui_data.save_file_path),
+                            denoise: gui_data.denoise_on_save,
+                        });
                     }
                 });
             });
