@@ -32,7 +32,10 @@ impl RenderMode {
 #[derive(Clone, Debug)]
 pub enum PushRender {
     SaveFrame(PathBuf),
-    SetHeatmapBand { low: u32, high: u32 },
+    SetHeatmapBand {
+        low: u32,
+        high: u32,
+    },
     SetRenderMode(RenderMode),
     /// ReSTIR DI on the wavefront path (off = plain NEE ground truth).
     SetRestirDi(bool),
@@ -104,7 +107,7 @@ impl GuiData {
     pub fn new() -> Self {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
-            restir_di: true,
+            restir_di: false,
             ..Default::default()
         }
     }

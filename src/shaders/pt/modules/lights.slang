@@ -26,11 +26,26 @@ uint num_mesh_lights() {
     return n;
 }
 
+float3 triangle_emission(Triangle tri, float3 bary) {
+    Material mat = materials[tri.material_idx];
+    float3 emission = mat.emission.rgb;
+    if (mat.emission_tex != TEX_NONE) {
+        float2 uv = tri.uvs[0] * bary.x + tri.uvs[1] * bary.y + tri.uvs[2] * bary.z;
+        emission *= textures[NonUniformResourceIndex(mat.emission_tex)]
+                        .SampleLevel(uv, 0).rgb;
+    }
+    return emission;
+}
+
 // Pick an emissive triangle by power. The CDF is stored un-normalized
 // (cdf[last] == total power), so we search against r * total.
+//
+// The entry count MUST come from emissive_tris (16-B stride, never padded),
+// not light_cdf.GetDimensions(): the host's descriptor range is 16-B aligned,
+// so a float CDF whose length isn't a multiple of 4 reports extra elements
+// and cdf[n - 1] reads undefined padding (total == 0 => pdf inf => no NEE).
 uint sample_cdf(float r, out float tri_prob) {
-    uint n, stride;
-    light_cdf.GetDimensions(n, stride);
+    uint n = num_mesh_lights();
     float total = light_cdf[n - 1];
     float target = r * total;
 
@@ -102,15 +117,17 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
 
     float3 ln = normalize(cross(tri.vertices[1].xyz - tri.vertices[0].xyz,
                                 tri.vertices[2].xyz - tri.vertices[0].xyz));
-    if (dot(ls.dir, ln) >= 0.0)
-        return false; // back side of the emitter
+    float cos_theta = abs(dot(ln, ls.dir));
+    if (cos_theta <= 0.0)
+        return false;
 
-    ls.radiance = materials[tri.material_idx].emission.rgb;
+    ls.radiance = triangle_emission(tri, w);
+    if (all(ls.radiance <= 0.0))
+        return false;
     ls.is_delta = false;
 
     // P(this triangle) = P(mesh bucket) * P(triangle | mesh).
     float select_prob = (float(n_mesh) / float(n_total)) * tri_prob;
-    float cos_theta = abs(dot(ln, ls.dir));
     ls.pdf = select_prob * (ls.dist * ls.dist) / (et.area * max(cos_theta, 1e-4));
     return true;
 }
@@ -119,7 +136,7 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
 // triangle a BSDF ray just hit — used to MIS-weight emitter hits. Returns 0
 // for surfaces NEE can't sample (so they get full weight). power_i =
 // area_i * luminance(emission), matching the CPU CDF build; the area cancels.
-float light_pdf_for_hit(uint tri_idx, float hit_dist, float3 ray_dir) {
+float light_pdf_for_hit(uint tri_idx, float3 bary, float hit_dist, float3 ray_dir) {
     uint n_mesh = num_mesh_lights();
     if (n_mesh == 0)
         return 0.0;
@@ -131,8 +148,7 @@ float light_pdf_for_hit(uint tri_idx, float hit_dist, float3 ray_dir) {
 
     Triangle tri = triangles[tri_idx];
 
-    // Un-textured emission, matching the CPU power computation.
-    float lum = luminance(materials[tri.material_idx].emission.rgb);
+    float lum = luminance(triangle_emission(tri, bary));
     if (lum <= 0.0)
         return 0.0;
 

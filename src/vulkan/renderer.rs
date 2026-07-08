@@ -119,7 +119,7 @@ impl VulkanRenderer {
             present_rate: FPSCounter::new(60),
             gui_sender: None,
             render_mode: RenderMode::default(),
-            restir_di: true,
+            restir_di: false,
             prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
@@ -178,8 +178,10 @@ impl VulkanRenderer {
         // No GPU stall needed: uniforms are per-slot (a slot is only rewritten
         // after its fence signals) and the dispatch-order barrier in
         // record_dispatch makes the frame-0 dispatch overwrite anything stale
-        // still in flight (alpha = 1 when frame == 0).
+        // still in flight. The shader must bypass the accumulator read on
+        // frame 0; lerp(prev, color, 1) would keep NaNs from stale memory alive.
         self.frame = 0;
+        self.prev_camera = None;
     }
 
     /// Accumulated path-trace samples (includes any in-flight dispatch).
@@ -192,7 +194,7 @@ impl VulkanRenderer {
         self.path_tracer.rebuild_pipelines(&self.ctx.device, set)?;
         self.last_shader_spv = Some(set.clone());
         // restart accumulation so old-shader samples aren't blended in
-        self.frame = 0;
+        self.reset_accumulator();
         Ok(())
     }
 
@@ -221,7 +223,8 @@ impl VulkanRenderer {
         self.path_tracer.destroy(&self.ctx.device);
         self.path_tracer = new_path_tracer;
         self.scene = new_scene;
-        self.path_tracer.upload_scene(&self.ctx.device, &self.scene)?;
+        self.path_tracer
+            .upload_scene(&self.ctx.device, &self.scene)?;
 
         self.heatmap.reload_scene(&self.ctx, &self.scene)?;
         self.heatmap_band = (0, self.heatmap.max_depth());
@@ -232,7 +235,7 @@ impl VulkanRenderer {
         }
 
         // restart accumulation; device is already idle
-        self.frame = 0;
+        self.reset_accumulator();
         Ok(())
     }
 
@@ -279,7 +282,8 @@ impl VulkanRenderer {
 
         let command_buffer = self.sync.compute_command_buffers[frame_index];
 
-        self.compute_timer.read_slot(&self.ctx.device, frame_index)?;
+        self.compute_timer
+            .read_slot(&self.ctx.device, frame_index)?;
 
         self.ctx
             .device
@@ -344,8 +348,6 @@ impl VulkanRenderer {
         gui_frame: Option<Arc<gui::GuiFrame>>,
         commands: &[PushRender],
     ) -> Result<()> {
-        let device = &self.ctx.device;
-
         // No fence wait here: the render loop only calls this after present_ready()
         // returned true, so the present fence is already signaled.
 
@@ -360,7 +362,7 @@ impl VulkanRenderer {
                     self.restir_di = *enabled;
                     // restart accumulation: the two estimators may not match
                     // exactly (documented ReSTIR bias stance)
-                    self.frame = 0;
+                    self.reset_accumulator();
                 }
                 PushRender::SaveFrame(path) => save_request = Some(path.clone()),
             }
@@ -374,6 +376,7 @@ impl VulkanRenderer {
 
         let render_extent = self.path_tracer.render_size();
         let panel_width = self.gui.panel_width();
+        let device = &self.ctx.device;
 
         let result = device.acquire_next_image_khr(
             self.swapchain.swapchain,

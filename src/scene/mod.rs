@@ -20,9 +20,11 @@ use anyhow::Result;
 use bufferbuilder::BufferBuilder;
 pub mod bufferbuilder;
 // alternative scene loaders, kept around but not all wired up
+pub mod fbx;
 #[allow(dead_code)]
 pub mod gltf;
 pub mod loader;
+pub mod mitsuba;
 #[allow(dead_code)]
 pub mod weird;
 #[allow(dead_code)]
@@ -216,7 +218,7 @@ impl Scene {
             let mat_idx = triangle.material_index.0 as usize;
             if mat_idx < self.components.materials.len() {
                 let material = &self.components.materials[mat_idx];
-                let emission = material.emission.0;
+                let emission = material.emission.0 * self.emission_texture_average(material);
 
                 // Check if material is emissive (has non-zero emission)
                 if emission.length_squared() > 0.0 {
@@ -269,6 +271,33 @@ impl Scene {
         println!("Total power: {}", total_power);
     }
 
+    fn emission_texture_average(&self, material: &crate::Material) -> Vec3 {
+        if material.emission_tex.0 == u32::MAX {
+            return Vec3::ONE;
+        }
+
+        let Some(texture) = self
+            .components
+            .textures
+            .get(material.emission_tex.0 as usize)
+        else {
+            return Vec3::ONE;
+        };
+
+        let mut sum = Vec3::ZERO;
+        let mut count = 0.0;
+        for px in texture.pixels.chunks_exact(4) {
+            sum += Vec3::new(
+                srgb_to_linear(px[0] as f32 / 255.0),
+                srgb_to_linear(px[1] as f32 / 255.0),
+                srgb_to_linear(px[2] as f32 / 255.0),
+            );
+            count += 1.0;
+        }
+
+        if count > 0.0 { sum / count } else { Vec3::ONE }
+    }
+
     fn load_cubemap_textures<P: AsRef<Path>>(paths: [P; 6]) -> Result<TextureData> {
         let mut combined_pixels = Vec::new();
         let mut width = 0;
@@ -296,5 +325,13 @@ impl Scene {
             format: TextureFormat::R8G8B8A8,
             pixels: combined_pixels,
         })
+    }
+}
+
+fn srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
     }
 }

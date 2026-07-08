@@ -8,34 +8,77 @@ camera:
 
 materials:
   Plastic_Orange:
-    base_colour: [255, 97, 3]
-    roughness: 0.0
-    metallic: 1.0
+    base_colour: [255, 65, 8]
+    roughness: 0.16
+    metallic: 0.18
+    subsurface: 0.0
+    anisotropic: 0.12
     sheen: 0.0
-    clearcoat: 1.
+    sheen_tint: 0.5
+    clearcoat: 1.0
+    clearcoat_roughness: 0.025
+    specular_tint: 0.28
+    spec_trans: 0.0
+    ior: 1.55
+  Plastic_Black:
+    base_colour: [4, 4, 4]
+    roughness: 0.32
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
     specular_tint: 0.0
-    ior: 1.5
-  Plastic_Black: 
-    base_colour: [0, 0, 0]
-    roughness: 0.001
-    metallic: 0.1
-    specular_tint: 0.0063
-    ior: 1.5
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.35
+    clearcoat_roughness: 0.12
+    spec_trans: 0.0
+    ior: 1.46
   Glass:
-    roughness: 0.0
-    clearcoat: 1.
+    base_colour: [220, 238, 245]
+    roughness: 0.03
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
+    specular_tint: 0.0
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.0
+    clearcoat_roughness: 0.03
     spec_trans: 1.0
-    ior: 1.5
+    ior: 1.52
   Metal:
-    base_colour: [170, 170, 170]
+    base_colour: [175, 168, 156]
     metallic: 1.0
-    roughness: 0.0
+    roughness: 0.18
+    subsurface: 0.0
+    anisotropic: 0.25
+    specular_tint: 0.0
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.0
+    clearcoat_roughness: 0.03
+    spec_trans: 0.0
+    ior: 1.5
   Floor:
-    base_colour: [147, 147, 147]
-    specular_tint: 0.5786
+    base_colour: [118, 116, 110]
+    roughness: 0.62
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
+    specular_tint: 0.05
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.0
+    clearcoat_roughness: 0.03
+    spec_trans: 0.0
     ior: 1.5
   Light:
-    emission: [25500, 25500, 25500]
+    base_colour: [255, 246, 232]
+    emission: [22000, 20500, 18500]
+    roughness: 0.5
+    metallic: 0.0
+    spec_trans: 0.0
+    ior: 1.0
 surfaces:
   - type: "object"
     smooth: true

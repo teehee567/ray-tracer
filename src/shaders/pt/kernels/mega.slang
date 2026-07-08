@@ -52,7 +52,9 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         if (any(emitted > 0.0)) {
             float mis_w = 1.0;
             if (prev_pdf > 0.0) {
-                float l_pdf = light_pdf_for_hit(hit.tri, hit.t, rd);
+                float3 hit_bary = float3(1.0 - hit.bary.x - hit.bary.y,
+                                         hit.bary.x, hit.bary.y);
+                float l_pdf = light_pdf_for_hit(hit.tri, hit_bary, hit.t, rd);
                 if (l_pdf > 0.0)
                     mis_w = power_heuristic(prev_pdf, l_pdf);
             }
@@ -110,12 +112,19 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint rng_state = seed_rng(pixel_index, cam.frame);
 
     Ray ray = generate_ray(tid.xy, rng_state);
-    float3 color = suppress_fireflies(path_trace(ray, rng_state), 5.0);
+    float3 color = suppress_fireflies(path_trace(ray, rng_state), 50.0);
 
     int2 coord = int2(tid.xy);
-    float4 prev = accumulator[coord];
-    float alpha = 1.0 / float(cam.frame + 1);
-    float4 next = lerp(prev, float4(color, 1.0), alpha);
+    float4 next;
+    if (cam.frame == 0) {
+        next = float4(color, 1.0);
+    } else {
+        float4 prev = accumulator[coord];
+        if (!all_finite(prev.rgb))
+            prev = float4(0, 0, 0, 1);
+        float alpha = 1.0 / float(cam.frame + 1);
+        next = lerp(prev, float4(color, 1.0), alpha);
+    }
 
     accumulator[coord] = next;
     framebuffer[coord] = float4(filmic_tone_mapping(next.rgb), next.a);

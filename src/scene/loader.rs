@@ -9,6 +9,21 @@ use glam::Vec3;
 
 impl Scene {
     pub fn from_new(path: &str) -> Result<Self> {
+        // Dispatch on file extension so the same entry point handles the YAML
+        // scenes, glTF models and the FBX/pyscene assets (e.g. Bistro).
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "fbx" => return Self::from_fbx(path),
+            "pyscene" => return Self::from_pyscene(path),
+            "gltf" | "glb" => return Self::from_gltf(path),
+            "xml" => return Self::from_mitsuba_xml(path),
+            _ => {}
+        }
+
         let mut scene = Scene {
             root: serde_yaml::Value::default(),
             components: SceneComponents::default(),

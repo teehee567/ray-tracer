@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use glam::{Mat4, UVec2, Vec2, Vec3, Vec4, camera::rh::view};
 use serde_yaml::Value;
 
 use crate::{
-    AMat4, AUVec2, AVec2, AVec3, Af32, Au32, CameraBufferObject, Material, SceneComponents,
+    AMat4, AUVec2, AVec2, AVec3, Af32, Au32, CameraBufferObject, Light, Material, SceneComponents,
     Triangle,
 };
 
@@ -127,6 +129,18 @@ fn camera_interior() -> CameraBufferObject {
     ubo
 }
 
+fn is_sponza_path(path: &str) -> bool {
+    let path = Path::new(path);
+    path.file_stem()
+        .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("sponza"))
+        || path.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("sponza")
+        })
+}
+
 impl Scene {
     pub fn from_gltf(path: &str) -> Result<Self> {
         let (gltf, buffers, images) = gltf::import(path)?;
@@ -151,8 +165,59 @@ impl Scene {
         println!("Triangles: {}", scene.components.triangles.len());
 
         scene.build_bvh();
+        if is_sponza_path(path) {
+            scene.add_sponza_daylight();
+        }
+        scene.build_lights();
 
         Ok(scene)
+    }
+
+    fn add_sponza_daylight(&mut self) {
+        let Some((min, max)) = self.triangle_bounds() else {
+            return;
+        };
+
+        let center = (min + max) * 0.5;
+        let size = max - min;
+        let height = size.y.max(1.0);
+        let long_is_x = size.x >= size.z;
+        let long_extent = if long_is_x { size.x } else { size.z };
+        let y = max.y + height * 0.35;
+        let daylight = Vec3::new(1.0, 0.93, 0.82);
+        let base_power = (height * height * 35.0).max(800.0);
+
+        for (offset, scale) in [(-0.30, 0.75), (0.0, 1.20), (0.30, 0.75)] {
+            let mut position = center;
+            position.y = y;
+            if long_is_x {
+                position.x += long_extent * offset;
+            } else {
+                position.z += long_extent * offset;
+            }
+
+            self.components
+                .lights
+                .push(Light::point(position, daylight * base_power * scale));
+        }
+
+        println!("Added {} Sponza daylight point lights", 3);
+    }
+
+    fn triangle_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut found = false;
+
+        for triangle in &self.components.triangles {
+            for vertex in &triangle.vertices {
+                min = min.min(vertex.0);
+                max = max.max(vertex.0);
+                found = true;
+            }
+        }
+
+        found.then_some((min, max))
     }
 
     fn load_textures(&mut self, images: &[gltf::image::Data]) -> Result<()> {

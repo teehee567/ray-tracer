@@ -1,7 +1,18 @@
 // Firefly clamp + filmic tonemap — exact parity constants from main.comp.
 import sampling;
 
+bool all_finite(float3 v) {
+    return v.x == v.x && v.y == v.y && v.z == v.z
+        && abs(v.x) < 3.402823e38
+        && abs(v.y) < 3.402823e38
+        && abs(v.z) < 3.402823e38;
+}
+
 float3 suppress_fireflies(float3 color, float max_value) {
+    if (!all_finite(color))
+        return float3(0, 0, 0);
+
+    color = max(color, 0.0);
     float lum = luminance(color);
     if (lum > max_value)
         color *= max_value / lum;

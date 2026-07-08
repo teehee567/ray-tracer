@@ -73,7 +73,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
         float2 prev_px;
         if (reproject_pixel(ps.pos, restir_cam.prev_origin.xyz, restir_cam.prev_rotation, prev_px)) {
             uint2 pp = uint2(prev_px);
-            float4 cur_geom = float4(oct_encode(ps.n), ps.t, ps.rough);
+            // The previous G-buffer depth is measured along the previous
+            // camera ray, so compare against the current point's distance
+            // from that previous camera instead of the current-frame hit t.
+            float prev_t = length(ps.pos - restir_cam.prev_origin.xyz);
+            float4 cur_geom = float4(oct_encode(ps.n), prev_t, ps.rough);
             float4 prev_geom = gbuf_geom_read(1 - frame_parity, pp);
             if (gbuffer_similar(cur_geom, prev_geom)) {
                 Reservoir prev_r = r_prev[pp.y * cam.resolution.x + pp.x];

@@ -84,6 +84,9 @@ void reservoir_update(inout Reservoir r, LightSampleRef y, float w, float p_hat,
 // pixel. Clamp other.m before calling for the temporal M-clamp.
 void reservoir_merge(inout Reservoir r, Reservoir other, float p_hat_here,
                      inout uint rng_state) {
+    if (other.m <= 0.0 || other.w <= 0.0 || p_hat_here <= 0.0)
+        return;
+
     float w = p_hat_here * other.w * other.m;
     r.w_sum += w;
     r.m += other.m;
@@ -134,10 +137,13 @@ bool light_ref_contribution(LightSampleRef ref, float3 pos,
 
         float3 ln = normalize(cross(tri.vertices[1].xyz - tri.vertices[0].xyz,
                                     tri.vertices[2].xyz - tri.vertices[0].xyz));
-        float cos_l = dot(-wi, ln);
+        float cos_l = abs(dot(-wi, ln));
         if (cos_l <= 0.0)
-            return false; // back side of the emitter
-        contribution = materials[tri.material_idx].emission.rgb * cos_l / d_sq;
+            return false;
+        float3 emission = triangle_emission(tri, w);
+        if (all(emission <= 0.0))
+            return false;
+        contribution = emission * cos_l / d_sq;
         return true;
     }
     return false;

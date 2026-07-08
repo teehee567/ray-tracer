@@ -1,11 +1,10 @@
 camera:
   resolution: [900, 900]
-  focal_length: 2.6
-  focus_distance: 1
+  focal_length: 2.4
+  focus_distance: 30
   aperture_radius: 0
-  location: [8, 25, 30]
-  # location: [30, 15, -10]
-  look_at: [0, 5, 0]
+  location: [14, 16, 24]
+  look_at: [0, 4.5, 0]
 skybox: [
   "data/test_scene/boiler_room_skybox/px.png",
   "data/test_scene/boiler_room_skybox/nx.png",
@@ -16,137 +15,136 @@ skybox: [
 ]
 materials:
   Grid:
-    base_colour: [20, 20, 20]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
-    subsurface: 0.0
-    anisotropic: 0.0
-    sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
-    spec_trans: 0.0
-    ior: 1.5
-  Measurements:
-    base_colour: [255, 255, 255]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
-    subsurface: 0.0
-    anisotropic: 0.0
-    sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
-    spec_trans: 0.0
-    ior: 1.5
-  Numbers:
-    base_colour: [0, 0, 0]
-    specular_tint: 0.3
-    roughness: 1.
-    metallic: 0.
-    subsurface: 0.0
-    anisotropic: 0.0
-    sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
-    spec_trans: 0.0
-    ior: 1.5
-  OBJ_Base:
-    base_colour: [10, 10, 10]
-    specular_tint: 0.3
-    roughness: 1.
-    metallic: 0.
-    subsurface: 1.0
-    anisotropic: 0.0
-    sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
-    spec_trans: 0.0
-    ior: 1.5
-  OBJ_Core:
-    base_colour: [10, 10, 10]
-    specular_tint: 0.3
-    roughness: 1.
+    base_colour: [42, 41, 38]
+    specular_tint: 0.05
+    roughness: 0.72
     metallic: 0.0
     subsurface: 0.0
     anisotropic: 0.0
     sheen: 0.0
-    sheen_tint: 0.0
+    sheen_tint: 0.5
     clearcoat: 0.0
-    clearcoat_roughness: 0.0
+    clearcoat_roughness: 0.03
+    spec_trans: 0.0
+    ior: 1.5
+  Measurements:
+    base_colour: [210, 204, 190]
+    specular_tint: 0.08
+    roughness: 0.48
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.08
+    clearcoat_roughness: 0.18
+    spec_trans: 0.0
+    ior: 1.5
+  Numbers:
+    base_colour: [14, 16, 18]
+    specular_tint: 0.02
+    roughness: 0.82
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.0
+    clearcoat_roughness: 0.03
+    spec_trans: 0.0
+    ior: 1.5
+  OBJ_Base:
+    base_colour: [34, 31, 28]
+    specular_tint: 0.05
+    roughness: 0.62
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.0
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.0
+    clearcoat_roughness: 0.03
+    spec_trans: 0.0
+    ior: 1.5
+  OBJ_Core:
+    base_colour: [46, 52, 60]
+    specular_tint: 0.08
+    roughness: 0.36
+    metallic: 0.0
+    subsurface: 0.0
+    anisotropic: 0.08
+    sheen: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.18
+    clearcoat_roughness: 0.12
     spec_trans: 0.0
     ior: 1.5
   OBJ_Main:
-    base_colour: [255, 255, 255]
-    specular_tint: 0.
-    roughness: 0.0
-    metallic: 0.
+    base_colour: [18, 88, 205]
+    specular_tint: 0.24
+    roughness: 0.14
+    metallic: 0.18
     subsurface: 0.0
-    anisotropic: 0.0
+    anisotropic: 0.08
     sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
-    spec_trans: 1.
-    ior: 1.5
+    sheen_tint: 0.5
+    clearcoat: 1.0
+    clearcoat_roughness: 0.025
+    spec_trans: 0.0
+    ior: 1.55
   OBJ_Subsurface_Bar:
-    base_colour: [255, 255, 255]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
-    subsurface: 0.0
+    base_colour: [255, 132, 82]
+    specular_tint: 0.12
+    roughness: 0.38
+    metallic: 0.0
+    subsurface: 0.35
     anisotropic: 0.0
     sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.25
+    clearcoat_roughness: 0.14
     spec_trans: 0.0
     ior: 1.5
   Outer_Circle_In:
-    base_colour: [0, 0, 0]
-    # emission: [255, 255, 255]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
+    base_colour: [12, 14, 16]
+    specular_tint: 0.04
+    roughness: 0.46
+    metallic: 0.0
     subsurface: 0.0
     anisotropic: 0.0
     sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.12
+    clearcoat_roughness: 0.16
     spec_trans: 0.0
     ior: 1.5
   Outer_Circle_Out:
-    base_colour: [255, 255, 255]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
+    base_colour: [226, 222, 211]
+    specular_tint: 0.06
+    roughness: 0.28
+    metallic: 0.0
     subsurface: 0.0
     anisotropic: 0.0
     sheen: 0.0
-    sheen_tint: 0.0
-    clearcoat: 0.0
-    clearcoat_roughness: 0.0
+    sheen_tint: 0.5
+    clearcoat: 0.22
+    clearcoat_roughness: 0.1
     spec_trans: 0.0
     ior: 1.5
   Outer_Light:
-    base_colour: [255, 0, 0]
-    emission: [100000, 100000, 100000]
-    specular_tint: 0.3
-    roughness: 0.05
-    metallic: 0.3
+    base_colour: [255, 244, 226]
+    emission: [28000, 25000, 21000]
+    specular_tint: 0.0
+    roughness: 0.5
+    metallic: 0.0
     subsurface: 0.0
     anisotropic: 0.0
     sheen: 0.0
-    sheen_tint: 0.0
+    sheen_tint: 0.5
     clearcoat: 0.0
-    clearcoat_roughness: 0.0
+    clearcoat_roughness: 0.03
     spec_trans: 0.0
-    ior: 1.5
+    ior: 1.0
 surfaces:
   - type: "object"
     smooth: true

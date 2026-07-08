@@ -25,3 +25,5 @@ Cargo.lock
 /target
 
 /src/shaders/out/
+
+/scenes/

@@ -15,6 +15,7 @@ egui_plot = "0.36"
 glam = { version = "0.33", features = ["serde"] }
 gltf = { version = "1.4", features = ["KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_specular", "KHR_materials_transmission", "KHR_texture_transform", "extensions"] }
 image = "0.25"
+image_dds = { version = "0.7", default-features = false, features = ["ddsfile", "image"] }
 log = "0.4"
 notify = "8.2.0"
 notify-debouncer-mini = "0.7.0"
@@ -29,6 +30,7 @@ smallvec = "1.15.2"
 spirq = "1.2.2"
 thiserror = "2"
 tobj = { version = "4", features = ["log"] }
+ufbx = "0.11"
 vulkanalia = { version = "0.35", features = ["libloading", "provisional", "window"] }
 winit = "0.30"
 
@@ -39,7 +41,7 @@ codegen-units = 1
 
 [profile.quick]
 inherits = "release"
-lte = false
+lto = false
 codegen-units = 256
 opt-level = 2
 debug = 1

@@ -155,7 +155,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (any(emitted > 0.0)) {
         float mis_w = 1.0;
         if (prev_pdf > 0.0) {
-            float l_pdf = light_pdf_for_hit(tri_idx, t_hit, rd);
+            float3 hit_bary = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            float l_pdf = light_pdf_for_hit(tri_idx, hit_bary, t_hit, rd);
             if (l_pdf > 0.0)
                 mis_w = power_heuristic(prev_pdf, l_pdf);
         }
@@ -184,7 +185,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
             float mis_w = 1.0;
             if (light_ref_kind(r.y) == LIGHT_REF_TRI) {
                 EmissiveTri et = emissive_tris[light_ref_index(r.y)];
-                float nee_pdf = light_pdf_for_hit(et.tri_index, dist_r, wi_r);
+                float3 light_bary = float3(1.0 - r.y.bary.x - r.y.bary.y,
+                                           r.y.bary.x, r.y.bary.y);
+                float nee_pdf = light_pdf_for_hit(et.tri_index, light_bary, dist_r, wi_r);
                 mis_w = power_heuristic(nee_pdf, bsdf_pdf);
             }
             float3 c = beta * f * contribution * r.w * mis_w;

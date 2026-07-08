@@ -185,7 +185,7 @@ fn main() -> Result<()> {
 
     let scene_path = env::args()
         .nth(1)
-        .unwrap_or_else(|| "./scenes/nice/lego_bulldozer.yaml".into());
+        .unwrap_or_else(|| "./scenes/mitsuba/bathroom2/scene.xml".into());
     let scene = Scene::from_new(&scene_path)?;
 
     let event_loop = EventLoop::new()?;
