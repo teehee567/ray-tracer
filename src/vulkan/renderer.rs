@@ -120,7 +120,7 @@ impl VulkanRenderer {
             present_rate: FPSCounter::new(60),
             gui_sender: None,
             render_mode: RenderMode::default(),
-            restir_di: false,
+            restir_di: true,
             prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,

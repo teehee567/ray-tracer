@@ -113,7 +113,7 @@ impl GuiData {
     pub fn new() -> Self {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
-            restir_di: false,
+            restir_di: true,
             denoise_on_save: true,
             ..Default::default()
         }
