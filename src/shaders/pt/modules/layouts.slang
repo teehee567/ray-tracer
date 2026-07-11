@@ -62,7 +62,7 @@ struct EmissiveTri {            // 16 B
     float power;
 };
 
-struct CameraData {             // matches the UBO in main.comp:41 (no arrays => std140 == std430)
+struct CameraData {             // matches CameraBufferObject (no arrays => std140 == std430)
     uint2 resolution;
     float2 uv;
     float focal_len;
@@ -71,4 +71,5 @@ struct CameraData {             // matches the UBO in main.comp:41 (no arrays =>
     uint frame;
     float4 origin;
     float4x4 rotation;          // glam is column-major — slangc needs -matrix-layout-column-major
+    uint max_bounces;           // runtime bounce cap (mega's loop bound)
 };

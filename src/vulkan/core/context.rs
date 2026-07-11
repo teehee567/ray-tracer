@@ -8,14 +8,16 @@ use vulkanalia::loader::{LIBRARY, LibloadingLoader};
 use vulkanalia::window as vk_window;
 use vulkanalia::{
     prelude::v1_0::*,
-    vk::{ExtDebugUtilsExtensionInstanceCommands, KhrSurfaceExtensionInstanceCommands},
+    vk::{
+        ExtDebugUtilsExtensionInstanceCommands, InstanceV1_1, KhrSurfaceExtensionInstanceCommands,
+    },
 };
 use winit::window::Window;
 
 use crate::vulkan::constants::{
-    DEVICE_EXTENSIONS, PORTABILITY_MACOS_VERSION, VALIDATION_BEST_PRACTICES,
-    VALIDATION_DEBUG_PRINTF, VALIDATION_ENABLED, VALIDATION_GPU_ASSISTED, VALIDATION_LAYER,
-    VALIDATION_SYNC,
+    DEVICE_EXTENSIONS, PORTABILITY_MACOS_VERSION, RAY_QUERY_EXTENSIONS,
+    VALIDATION_BEST_PRACTICES, VALIDATION_DEBUG_PRINTF, VALIDATION_ENABLED,
+    VALIDATION_GPU_ASSISTED, VALIDATION_LAYER, VALIDATION_SYNC,
 };
 
 #[derive(Debug, Error)]
@@ -36,6 +38,9 @@ pub struct VulkanContext {
     pub compute_queue: vk::Queue,
     pub present_queue: vk::Queue,
     pub command_pool: vk::CommandPool,
+    /// VK_KHR_acceleration_structure + VK_KHR_ray_query (+ bufferDeviceAddress)
+    /// are present and enabled; hardware ray tracing is available.
+    pub ray_query_supported: bool,
 }
 
 impl VulkanContext {
@@ -46,8 +51,15 @@ impl VulkanContext {
         let surface = vk_window::create_surface(&instance, window, window)?;
         let physical_device = pick_physical_device(&instance, surface)?;
         let queue_indices = QueueFamilyIndices::get(&instance, surface, physical_device)?;
-        let (device, compute_queue, present_queue) =
-            create_logical_device(&entry, &instance, physical_device, queue_indices)?;
+        let ray_query_supported = check_ray_query_support(&instance, physical_device);
+        info!("Hardware ray query support: {ray_query_supported}");
+        let (device, compute_queue, present_queue) = create_logical_device(
+            &entry,
+            &instance,
+            physical_device,
+            queue_indices,
+            ray_query_supported,
+        )?;
         let command_pool = create_command_pool(&device, queue_indices)?;
 
         Ok(Self {
@@ -61,6 +73,7 @@ impl VulkanContext {
             compute_queue,
             present_queue,
             command_pool,
+            ray_query_supported,
         })
     }
 
@@ -382,11 +395,40 @@ unsafe fn check_physical_device_extensions(
     }
 }
 
+/// All ray-query extensions present AND the accelerationStructure / rayQuery /
+/// bufferDeviceAddress features supported.
+unsafe fn check_ray_query_support(
+    instance: &Instance,
+    physical_device: vk::PhysicalDevice,
+) -> bool {
+    let extensions = match instance.enumerate_device_extension_properties(physical_device, None) {
+        Ok(props) => props.iter().map(|e| e.extension_name).collect::<HashSet<_>>(),
+        Err(_) => return false,
+    };
+    if !RAY_QUERY_EXTENSIONS.iter().all(|e| extensions.contains(e)) {
+        return false;
+    }
+
+    let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::builder();
+    let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::builder();
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::builder();
+    let mut features2 = vk::PhysicalDeviceFeatures2::builder()
+        .push_next(&mut accel)
+        .push_next(&mut ray_query)
+        .push_next(&mut features12);
+    instance.get_physical_device_features2(physical_device, &mut features2);
+
+    accel.acceleration_structure == vk::TRUE
+        && ray_query.ray_query == vk::TRUE
+        && features12.buffer_device_address == vk::TRUE
+}
+
 unsafe fn create_logical_device(
     entry: &Entry,
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
     indices: QueueFamilyIndices,
+    ray_query: bool,
 ) -> Result<(Device, vk::Queue, vk::Queue)> {
     // Queue Create Infos
     let mut unique_indices = HashSet::new();
@@ -413,6 +455,10 @@ unsafe fn create_logical_device(
         .map(|n| n.as_ptr())
         .collect::<Vec<_>>();
 
+    if ray_query {
+        extensions.extend(RAY_QUERY_EXTENSIONS.iter().map(|n| n.as_ptr()));
+    }
+
     if cfg!(target_os = "macos") && entry.version()? >= PORTABILITY_MACOS_VERSION {
         extensions.push(vk::KHR_PORTABILITY_SUBSET_EXTENSION.name.as_ptr());
     }
@@ -436,16 +482,29 @@ unsafe fn create_logical_device(
         .descriptor_binding_partially_bound(true)
         .descriptor_binding_variable_descriptor_count(true)
         .shader_sampled_image_array_non_uniform_indexing(true)
-        .timeline_semaphore(true);
+        .timeline_semaphore(true)
+        // AS builds require device addresses; only requested when supported
+        .buffer_device_address(ray_query);
+
+    // Hardware ray-query feature chain (only pushed when supported).
+    let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::builder()
+        .acceleration_structure(true);
+    let mut ray_query_features =
+        vk::PhysicalDeviceRayQueryFeaturesKHR::builder().ray_query(true);
 
     // Create. Note: device layers have been deprecated since Vulkan 1.0 — only instance
     // layers are used (the validation layer is already enabled at instance creation), so we
     // must not set enabled_layer_names here (enabledLayerCount must be 0).
-    let info = vk::DeviceCreateInfo::builder()
+    let mut info = vk::DeviceCreateInfo::builder()
         .push_next(&mut features12)
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
         .enabled_features(&features);
+    if ray_query {
+        info = info
+            .push_next(&mut accel_features)
+            .push_next(&mut ray_query_features);
+    }
 
     let device = instance.create_device(physical_device, &info, None)?;
     info!("Created Logical Device, {:?}", device);

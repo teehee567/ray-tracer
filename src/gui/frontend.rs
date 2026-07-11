@@ -325,6 +325,7 @@ impl GuiFrontend {
                         present_ms,
                         heatmap_ms,
                         compositor_ms,
+                        wavefront,
                     } => {
                         self.gui_data.compute_fps = compute_fps;
                         self.gui_data.compute_ms = compute_ms;
@@ -332,12 +333,16 @@ impl GuiFrontend {
                         self.gui_data.present_ms = present_ms;
                         self.gui_data.heatmap_ms = heatmap_ms;
                         self.gui_data.compositor_ms = compositor_ms;
+                        self.gui_data.wavefront_perf = wavefront;
                         self.gui_data.perf_history.push(
                             compute_ms as f32,
                             present_ms as f32,
                             heatmap_ms as f32,
                             compositor_ms as f32,
                         );
+                    }
+                    PushGui::Capabilities { hw_ray_query } => {
+                        self.gui_data.hw_rq_supported = hw_ray_query;
                     }
                     PushGui::HeatmapInfo { max_depth } => {
                         self.gui_data.heatmap_max_depth = max_depth;

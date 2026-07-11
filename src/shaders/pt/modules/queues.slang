@@ -9,9 +9,9 @@
 //
 // Host touchpoints (§2.9): buffers/images for bindings 0–9 and 13 (all
 // resolution-sized, reallocated on resize), headers buffer with usage
-// STORAGE | INDIRECT | TRANSFER_DST, per-bounce vkCmdFillBuffer resets,
-// vkCmdDispatchIndirect fed from the headers, and a push-constant range for
-// the per-bounce index.
+// STORAGE | INDIRECT | TRANSFER_DST, per-bounce 8-byte vkCmdFillBuffer resets
+// of count+groups_x, vkCmdDispatchIndirect fed from header offset +4, and a
+// push-constant range for the per-bounce index.
 
 static const uint GROUP = 128; // 64 would exceed 65535 groups at 4K (§2.3)
 
@@ -19,11 +19,13 @@ static const uint QUEUE_A = 0;
 static const uint QUEUE_B = 1;
 static const uint QUEUE_SHADOW = 2;
 
-struct QueueHeader {          // 16 B — first 12 B are a valid VkDispatchIndirectCommand
+struct QueueHeader {          // 16 B — bytes 4..16 are a valid VkDispatchIndirectCommand.
+    uint count;               // number of valid entries; the source of truth.
+                              // count first so the host resets count+groups_x
+                              // with a single 8-byte vkCmdFillBuffer.
     uint groups_x;            // ceil(count / GROUP); consumed by vkCmdDispatchIndirect
     uint groups_y;            // always 1
     uint groups_z;            // always 1
-    uint count;               // number of valid entries; the source of truth
 };
 
 struct ShadowRay {            // 48 B

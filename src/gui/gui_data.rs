@@ -1,6 +1,7 @@
 use std::{collections::VecDeque, path::PathBuf};
 
 use crate::gui::components::perf_graph::PERF_HISTORY_LEN;
+use crate::vulkan::StageBreakdown;
 
 /// Which backend output is shown in the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -43,6 +44,10 @@ pub enum PushRender {
     SetRenderMode(RenderMode),
     /// ReSTIR DI on the wavefront path (off = plain NEE ground truth).
     SetRestirDi(bool),
+    /// Bounce cap of the path-trace loop (clamped to 1..=MAX_BOUNCES).
+    SetMaxBounces(u32),
+    /// Hardware ray query (VK_KHR_ray_query) instead of the software BVH.
+    SetHwRayQuery(bool),
 }
 
 pub enum PushGui {
@@ -63,9 +68,15 @@ pub enum PushGui {
         present_ms: f64,
         heatmap_ms: f64,
         compositor_ms: f64,
+        /// Per-kernel wavefront breakdown (None outside wavefront mode).
+        wavefront: Option<StageBreakdown>,
     },
     HeatmapInfo {
         max_depth: u32,
+    },
+    /// One-shot device capabilities, sent when the render thread starts.
+    Capabilities {
+        hw_ray_query: bool,
     },
     RenderResolution {
         width: u32,
@@ -96,6 +107,13 @@ pub struct GuiData {
 
     pub render_mode: RenderMode,
     pub restir_di: bool,
+    /// Path-trace bounce cap (slider, 1..=MAX_BOUNCES).
+    pub max_bounces: u32,
+    /// Device supports VK_KHR_ray_query (checkbox hidden otherwise).
+    pub hw_rq_supported: bool,
+    pub hw_ray_query: bool,
+    /// Latest per-kernel wavefront timings, if the wavefront path is active.
+    pub wavefront_perf: Option<StageBreakdown>,
     pub user_paused: bool,
     pub sample_count: u32,
     /// Actual paused state on the render thread (user pause or minimized).
@@ -114,6 +132,8 @@ impl GuiData {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
             restir_di: true,
+            max_bounces: 8,
+            hw_ray_query: true,
             denoise_on_save: true,
             ..Default::default()
         }

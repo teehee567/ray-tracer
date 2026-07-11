@@ -188,6 +188,15 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
     }
 
     let read = |name: &str| read_spv(&shader_dir.join("out").join(name));
+    // HW ray-query variants are optional: a missing file degrades the reload
+    // to software-only instead of failing it
+    let read_opt = |name: &str| match read_spv(&shader_dir.join("out").join(name)) {
+        Ok(spv) => Some(spv),
+        Err(err) => {
+            log::warn!("{err}; hardware ray-query variant skipped");
+            None
+        }
+    };
     Ok(PtShaderSet {
         mega: read("pt_mega.spv")?,
         raygen: read("pt_raygen.spv")?,
@@ -198,6 +207,9 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
         lut_bake: read("pt_lut_bake.spv")?,
         restir_temporal: read("pt_restir_di_temporal.spv")?,
         restir_spatial: read("pt_restir_di_spatial.spv")?,
+        intersect_hw: read_opt("pt_intersect_hw.spv"),
+        shadow_hw: read_opt("pt_shadow_hw.spv"),
+        restir_temporal_hw: read_opt("pt_restir_di_temporal_hw.spv"),
     })
 }
 

@@ -12,5 +12,6 @@ mod renderer;
 mod utils;
 
 pub use constants::OFFSCREEN_FRAME_COUNT;
-pub use path_tracer::PtShaderSet;
+pub use path_tracer::{MAX_BOUNCES, PtShaderSet};
 pub use renderer::VulkanRenderer;
+pub use utils::stage_timer::StageBreakdown;

@@ -90,6 +90,8 @@ impl GuiPanels {
                     ui.heading("Frame timing");
                     draw_perf_graph(ui, &gui_data.perf_history);
 
+                    Self::draw_wavefront_breakdown(ui, gui_data);
+
                     ui.separator();
                     ui.heading("Panel");
                     let width_px = panel_width_pixels(pixels_per_point);
@@ -128,6 +130,45 @@ impl GuiPanels {
     pub fn send_command(&self, command: RenderCommand) -> Result<()> {
         self.render_sender.try_send(command)?;
         Ok(())
+    }
+
+    /// Per-kernel GPU times of the last completed wavefront frame, with an
+    /// expandable per-bounce table.
+    fn draw_wavefront_breakdown(ui: &mut egui::Ui, gui_data: &GuiData) {
+        let Some(perf) = &gui_data.wavefront_perf else {
+            return;
+        };
+        if gui_data.render_mode != RenderMode::PathTracer {
+            return;
+        }
+        egui::CollapsingHeader::new("Wavefront breakdown")
+            .default_open(false)
+            .show(ui, |ui| {
+                let rows: [(&str, f64); 7] = [
+                    ("Raygen", perf.raygen_ms),
+                    ("Intersect", perf.intersect_ms),
+                    ("ReSTIR", perf.restir_ms),
+                    ("Shade", perf.shade_ms),
+                    ("Shadow", perf.shadow_ms),
+                    ("Accumulate", perf.accumulate_ms),
+                    ("Other", perf.other_ms),
+                ];
+                for (name, ms) in rows {
+                    ui.label(format!("{name}: {ms:.3} ms"));
+                }
+                ui.label(format!("Total: {:.3} ms", perf.total_ms));
+
+                egui::CollapsingHeader::new("Per bounce")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.monospace("bounce  isect   shade   shadow");
+                        for (b, [isect, shade, shadow]) in perf.per_bounce.iter().enumerate() {
+                            ui.monospace(format!(
+                                "{b:>6}  {isect:>6.3}  {shade:>6.3}  {shadow:>6.3}"
+                            ));
+                        }
+                    });
+            });
     }
 
     fn draw_shader_controls(&self, ui: &mut egui::Ui, gui_data: &GuiData) {
@@ -184,6 +225,26 @@ impl GuiPanels {
             ui.checkbox(&mut gui_data.restir_di, "ReSTIR DI");
             if gui_data.restir_di != previous_restir {
                 let _ = self.send(PushRender::SetRestirDi(gui_data.restir_di));
+            }
+
+            if gui_data.hw_rq_supported {
+                let previous_hw = gui_data.hw_ray_query;
+                ui.checkbox(&mut gui_data.hw_ray_query, "HW ray query")
+                    .on_hover_text("Trace with RT cores (VK_KHR_ray_query) instead of the software BVH");
+                if gui_data.hw_ray_query != previous_hw {
+                    let _ = self.send(PushRender::SetHwRayQuery(gui_data.hw_ray_query));
+                }
+            }
+        }
+
+        if gui_data.render_mode != RenderMode::BvhHeatmap {
+            let slider = egui::Slider::new(
+                &mut gui_data.max_bounces,
+                1..=crate::vulkan::MAX_BOUNCES,
+            )
+            .text("Max bounces");
+            if ui.add(slider).changed() {
+                let _ = self.send(PushRender::SetMaxBounces(gui_data.max_bounces));
             }
         }
 

@@ -26,6 +26,15 @@ pub const DEVICE_EXTENSIONS: &[vk::ExtensionName] = &[
     vk::KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION.name,
 ];
 
+/// Optional hardware ray-query set: enabled together when the device supports
+/// all of them (plus the accelerationStructure/rayQuery/bufferDeviceAddress
+/// features); see VulkanContext::ray_query_supported.
+pub const RAY_QUERY_EXTENSIONS: &[vk::ExtensionName] = &[
+    vk::KHR_ACCELERATION_STRUCTURE_EXTENSION.name,
+    vk::KHR_RAY_QUERY_EXTENSION.name,
+    vk::KHR_DEFERRED_HOST_OPERATIONS_EXTENSION.name,
+];
+
 pub const PORTABILITY_MACOS_VERSION: Version = Version::new(1, 3, 216);
 pub const TILE_SIZE: u32 = 8;
 pub const OFFSCREEN_FRAME_COUNT: usize = 3;

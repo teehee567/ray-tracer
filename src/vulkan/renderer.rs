@@ -25,6 +25,7 @@ use super::gui_renderer::GuiRenderer;
 use super::path_tracer::{PathTracer, PtDispatch, PtShaderSet};
 use super::present::{HeatmapParams, PresentFrame, PresentTimers, record_present_commands};
 use super::utils::gpu_timer::GpuTimer;
+use super::utils::stage_timer::{StageBreakdown, StageTimer};
 
 /// Snapshot of the renderer's timing counters, handed to the GUI each frame.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,6 +51,8 @@ pub struct VulkanRenderer {
     frame: usize,
     resized: bool,
     compute_timer: GpuTimer,
+    /// Per-kernel wavefront timings (intersect/shade/shadow/... per bounce).
+    stage_timer: StageTimer,
     present_timer: GpuTimer,
     heatmap_timer: GpuTimer,
     compositor_timer: GpuTimer,
@@ -58,6 +61,11 @@ pub struct VulkanRenderer {
     render_mode: RenderMode,
     /// ReSTIR DI on the wavefront path; off = plain NEE ground truth.
     restir_di: bool,
+    /// Bounce cap of the wavefront host loop (and mega's, via the camera UBO).
+    max_bounces: u32,
+    /// Trace with VK_KHR_ray_query instead of the software BVH (wavefront
+    /// only; requires device support — falls back silently otherwise).
+    hw_ray_query: bool,
     /// Last camera pose handed to the GPU — the ReSTIR reprojection source.
     prev_camera: Option<(Vec3, Mat4)>,
     heatmap_band: (u32, u32),
@@ -77,6 +85,7 @@ impl VulkanRenderer {
         )?;
 
         let compute_timer = GpuTimer::new(&ctx, OFFSCREEN_FRAME_COUNT)?;
+        let stage_timer = StageTimer::new(&ctx, OFFSCREEN_FRAME_COUNT)?;
         let present_timer = GpuTimer::new(&ctx, OFFSCREEN_FRAME_COUNT)?;
         let heatmap_timer = GpuTimer::new(&ctx, OFFSCREEN_FRAME_COUNT)?;
         let compositor_timer = GpuTimer::new(&ctx, OFFSCREEN_FRAME_COUNT)?;
@@ -114,6 +123,7 @@ impl VulkanRenderer {
             frame: 0,
             resized: false,
             compute_timer,
+            stage_timer,
             present_timer,
             heatmap_timer,
             compositor_timer,
@@ -121,6 +131,9 @@ impl VulkanRenderer {
             gui_sender: None,
             render_mode: RenderMode::default(),
             restir_di: true,
+            max_bounces: 8,
+            // default to hardware traversal wherever it exists
+            hw_ray_query: true,
             prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
@@ -128,12 +141,15 @@ impl VulkanRenderer {
     }
 
     pub unsafe fn upload_scene(&mut self) -> Result<()> {
-        self.path_tracer.upload_scene(&self.ctx.device, &self.scene)
+        self.path_tracer.upload_scene(&self.ctx, &self.scene)
     }
 
     pub fn set_gui_sender(&mut self, sender: Sender<PushGui>) {
         let _ = sender.try_send(PushGui::HeatmapInfo {
             max_depth: self.heatmap.max_depth(),
+        });
+        let _ = sender.try_send(PushGui::Capabilities {
+            hw_ray_query: self.path_tracer.hw_ray_query_available(),
         });
         self.gui_sender = Some(sender);
     }
@@ -224,8 +240,7 @@ impl VulkanRenderer {
         self.path_tracer.destroy(&self.ctx.device);
         self.path_tracer = new_path_tracer;
         self.scene = new_scene;
-        self.path_tracer
-            .upload_scene(&self.ctx.device, &self.scene)?;
+        self.path_tracer.upload_scene(&self.ctx, &self.scene)?;
 
         self.heatmap.reload_scene(&self.ctx, &self.scene)?;
         self.heatmap_band = (0, self.heatmap.max_depth());
@@ -244,6 +259,11 @@ impl VulkanRenderer {
     pub fn render_resolution(&self) -> (u32, u32) {
         let size = self.path_tracer.render_size();
         (size.x, size.y)
+    }
+
+    /// Per-kernel breakdown of the last completed wavefront frame.
+    pub fn wavefront_breakdown(&self) -> Option<StageBreakdown> {
+        self.stage_timer.last_breakdown().cloned()
     }
 
     pub fn last_timer_perf(&self) -> TimerPerf {
@@ -285,6 +305,7 @@ impl VulkanRenderer {
 
         self.compute_timer
             .read_slot(&self.ctx.device, frame_index)?;
+        self.stage_timer.read_slot(&self.ctx.device, frame_index)?;
 
         self.ctx
             .device
@@ -315,6 +336,9 @@ impl VulkanRenderer {
             mode,
             restir,
             history_valid,
+            self.max_bounces,
+            self.hw_ray_query,
+            &mut self.stage_timer,
         )?;
 
         device.reset_fences(&[self.sync.frame_fences[frame_index]])?;
@@ -364,6 +388,22 @@ impl VulkanRenderer {
                     // restart accumulation: the two estimators may not match
                     // exactly (documented ReSTIR bias stance)
                     self.reset_accumulator();
+                }
+                PushRender::SetMaxBounces(bounces) => {
+                    let clamped = (*bounces).clamp(1, super::path_tracer::MAX_BOUNCES);
+                    if clamped != self.max_bounces {
+                        self.max_bounces = clamped;
+                        // the bounce cap changes the integrand
+                        self.reset_accumulator();
+                    }
+                }
+                PushRender::SetHwRayQuery(enabled) => {
+                    if *enabled != self.hw_ray_query {
+                        self.hw_ray_query = *enabled;
+                        // HW watertight traversal vs Möller-Trumbore epsilons
+                        // differ slightly; don't blend the two estimators
+                        self.reset_accumulator();
+                    }
                 }
                 PushRender::SaveFrame { path, denoise } => {
                     save_request = Some((path.clone(), *denoise));
@@ -532,6 +572,7 @@ impl VulkanRenderer {
         ubo.resolution = AUVec2(render_extent);
         ubo.view_port_uv = AVec2(viewport_uv(render_extent));
         ubo.time = Au32(self.frame as u32);
+        ubo.max_bounces = Au32(self.max_bounces);
 
         // ReSTIR reprojection source: last frame's pose (current on frame 0)
         let current = (ubo.location.0, ubo.rotation.0);
@@ -570,6 +611,7 @@ impl VulkanRenderer {
 
         self.present_timer.destroy(device);
         self.compute_timer.destroy(device);
+        self.stage_timer.destroy(device);
         self.heatmap_timer.destroy(device);
         self.compositor_timer.destroy(device);
         self.gui.destroy(device);

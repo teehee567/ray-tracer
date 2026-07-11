@@ -18,7 +18,6 @@ import tonemap;
 import openpbr;
 import surface;
 
-static const uint MAX_BOUNCES = 24;
 static const float EPS = 0.001;
 
 float3 path_trace(Ray primary, inout uint rng_state) {
@@ -32,7 +31,8 @@ float3 path_trace(Ray primary, inout uint rng_state) {
     float3 ro = primary.origin;
     float3 rd = primary.direction;
 
-    for (uint bounce = 0; bounce < MAX_BOUNCES; bounce++) {
+    // runtime bounce cap, shared with the wavefront host loop
+    for (uint bounce = 0; bounce < cam.max_bounces; bounce++) {
         Hit hit = trace_closest(ro, rd);
 
         if (hit.tri == INVALID_INDEX) {

@@ -20,6 +20,9 @@ pub struct CameraBufferObject {
     pub time: Au32,
     pub location: AVec3,
     pub rotation: AMat4,
+    /// Path-trace bounce cap; written by the renderer each frame (scalar after
+    /// a mat4 — std140 and std430 layouts stay identical).
+    pub max_bounces: Au32,
 }
 
 /// viewport size from resolution
@@ -43,6 +46,7 @@ impl Default for CameraBufferObject {
             view_port_uv: AVec2::default(),
             time: Au32::default(),
             rotation: AMat4::default(),
+            max_bounces: Au32(8),
         };
         let resolution = UVec2::new(1920, 1080);
         let rotation = Vec3::new(0., 210., 0.);
@@ -166,6 +170,7 @@ impl<'de> Deserialize<'de> for CameraBufferObject {
                     time: Au32(0),
                     location: AVec3(location),
                     rotation: AMat4(rotation),
+                    max_bounces: Au32(8),
                 })
             }
         }

@@ -20,6 +20,9 @@ import camera;
 import gbuffer;
 import reservoir;
 import restir_surface;
+#ifdef PT_HW_RQ
+import trace_hw;
+#endif
 
 static const float EPS = 0.001;
 
@@ -61,8 +64,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (r.w_sum > 0.0) {
         float3 wi, contribution;
         float dist;
-        if (!light_ref_contribution(r.y, ps.pos, wi, dist, contribution)
-            || trace_occluded(ps.pos + ps.n * EPS, wi, dist - 2.0 * EPS)) {
+        bool lit = light_ref_contribution(r.y, ps.pos, wi, dist, contribution);
+#ifdef PT_HW_RQ
+        bool occluded = lit && trace_occluded_hw(ps.pos + ps.n * EPS, wi, dist - 2.0 * EPS);
+#else
+        bool occluded = lit && trace_occluded(ps.pos + ps.n * EPS, wi, dist - 2.0 * EPS);
+#endif
+        if (!lit || occluded) {
             r.w_sum = 0.0;
             r.p_hat_y = 0.0;
         }

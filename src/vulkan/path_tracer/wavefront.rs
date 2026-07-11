@@ -27,22 +27,26 @@ use crate::vulkan::core::reflect::{
     reflect_descriptor_bindings,
 };
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
+use crate::vulkan::utils::stage_timer::{StageTag, StageTimer};
 
 use super::PtShaderSet;
 
-/// Bounce count of the host-recorded loop. The megakernel's own loop bound
-/// (mega.slang MAX_BOUNCES) should match for parity comparisons.
-pub const MAX_BOUNCES: u32 = 24;
+/// Upper limit of the runtime bounce-cap setting (the host loop bound is a
+/// per-frame parameter; see VulkanRenderer::max_bounces).
+pub const MAX_BOUNCES: u32 = 32;
 
 const LUT_SIZE: u32 = 32;
 
-/// Header buffer layout: [queue A, queue B, shadow], 16 B each; the first
-/// 12 B of each header are the VkDispatchIndirectCommand (queues.slang).
+/// Header buffer layout: [queue A, queue B, shadow], 16 B each; bytes 4..16
+/// of each header are the VkDispatchIndirectCommand (queues.slang). count
+/// sits first so count+groups_x reset with one 8-byte fill.
 const HEADER_STRIDE: u64 = 16;
 const HEADER_SHADOW: u64 = 2;
-/// Byte offsets of the fields the per-bounce resets touch.
-const HEADER_GROUPS_X: u64 = 0;
-const HEADER_COUNT: u64 = 12;
+/// Byte offset of the VkDispatchIndirectCommand within a header.
+const HEADER_INDIRECT: u64 = 4;
+/// Byte offset + size of the per-bounce reset region (count + groups_x).
+const HEADER_RESET_OFFSET: u64 = 0;
+const HEADER_RESET_SIZE: u64 = 8;
 
 /// Push-constant flags (queues.slang PT_FLAG_*).
 const FLAG_RESTIR_DI: u32 = 1;
@@ -56,6 +60,10 @@ const ACCUMULATE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_accumulate.sp
 const LUT_BAKE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_lut_bake.spv");
 const RESTIR_TEMPORAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_temporal.spv");
 const RESTIR_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_spatial.spv");
+const INTERSECT_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect_hw.spv");
+const SHADOW_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_shadow_hw.spv");
+const RESTIR_TEMPORAL_HW_SPV: &[u8] =
+    include_bytes!("../../shaders/out/pt_restir_di_temporal_hw.spv");
 
 /// Prev-camera pose for ReSTIR reprojection (reservoir.slang RestirCamera).
 /// One host-visible copy per frame in flight, written with the camera UBO.
@@ -75,6 +83,41 @@ struct Pipelines {
     lut_bake: vk::Pipeline,
     restir_temporal: vk::Pipeline,
     restir_spatial: vk::Pipeline,
+}
+
+/// Hardware ray-query replacements for the three tracing kernels; the other
+/// five pipelines are shared with the software set.
+struct HwPipelines {
+    intersect: vk::Pipeline,
+    shadow: vk::Pipeline,
+    restir_temporal: vk::Pipeline,
+}
+
+impl HwPipelines {
+    unsafe fn create(
+        device: &Device,
+        layout: vk::PipelineLayout,
+        set: &PtShaderSet,
+    ) -> Result<Option<Self>> {
+        let (Some(intersect), Some(shadow), Some(restir_temporal)) = (
+            set.intersect_hw.as_ref(),
+            set.shadow_hw.as_ref(),
+            set.restir_temporal_hw.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            intersect: create_compute_pipeline_with_layout(device, layout, intersect)?,
+            shadow: create_compute_pipeline_with_layout(device, layout, shadow)?,
+            restir_temporal: create_compute_pipeline_with_layout(device, layout, restir_temporal)?,
+        }))
+    }
+
+    unsafe fn destroy(&mut self, device: &Device) {
+        for p in [self.intersect, self.shadow, self.restir_temporal] {
+            device.destroy_pipeline(p, None);
+        }
+    }
 }
 
 impl Pipelines {
@@ -284,6 +327,11 @@ pub struct Wavefront {
     set1: vk::DescriptorSet,
     set2: Vec<vk::DescriptorSet>, // per frame in flight (prev-camera UBO)
     pipelines: Pipelines,
+    /// HW ray-query replacements for intersect/shadow/restir_temporal; None
+    /// when the device (or the compiled shader set) lacks them.
+    pipelines_hw: Option<HwPipelines>,
+    /// TLAS bound at set 1 binding 19 when HW pipelines exist.
+    tlas: Option<vk::AccelerationStructureKHR>,
     buffers: PathBuffers,
     restir: RestirResources,
     lut_e_ggx: Image,
@@ -307,11 +355,17 @@ fn embedded_shader_set() -> PtShaderSet {
         lut_bake: LUT_BAKE_SPV.to_vec(),
         restir_temporal: RESTIR_TEMPORAL_SPV.to_vec(),
         restir_spatial: RESTIR_SPATIAL_SPV.to_vec(),
+        intersect_hw: Some(INTERSECT_HW_SPV.to_vec()),
+        shadow_hw: Some(SHADOW_HW_SPV.to_vec()),
+        restir_temporal_hw: Some(RESTIR_TEMPORAL_HW_SPV.to_vec()),
     }
 }
 
-fn reflect_wavefront(set: &PtShaderSet) -> Result<Vec<ReflectedBinding>> {
-    let kernels = [
+/// Merged interface. With `with_hw` the HW tracing kernels join the union, so
+/// the set-1 layout gains the acceleration-structure binding (19); SW
+/// pipelines on that layout simply never touch it.
+fn reflect_wavefront(set: &PtShaderSet, with_hw: bool) -> Result<Vec<ReflectedBinding>> {
+    let mut kernels: Vec<&Vec<u8>> = vec![
         &set.raygen,
         &set.intersect,
         &set.shade,
@@ -320,10 +374,18 @@ fn reflect_wavefront(set: &PtShaderSet) -> Result<Vec<ReflectedBinding>> {
         &set.lut_bake,
         &set.restir_temporal,
         &set.restir_spatial,
-    ]
-    .iter()
-    .map(|spv| reflect_descriptor_bindings(spv, vk::ShaderStageFlags::COMPUTE))
-    .collect::<Result<Vec<_>>>()?;
+    ];
+    if with_hw {
+        kernels.extend(
+            [&set.intersect_hw, &set.shadow_hw, &set.restir_temporal_hw]
+                .iter()
+                .filter_map(|spv| spv.as_ref()),
+        );
+    }
+    let kernels = kernels
+        .iter()
+        .map(|spv| reflect_descriptor_bindings(spv, vk::ShaderStageFlags::COMPUTE))
+        .collect::<Result<Vec<_>>>()?;
     merge_reflected(&kernels)
 }
 
@@ -332,10 +394,12 @@ impl Wavefront {
         ctx: &VulkanContext,
         set0_layout: vk::DescriptorSetLayout,
         extent: vk::Extent2D,
+        tlas: Option<vk::AccelerationStructureKHR>,
     ) -> Result<Self> {
         let device = &ctx.device;
         let shaders = embedded_shader_set();
-        let binding_signature = reflect_wavefront(&shaders)?;
+        let with_hw = tlas.is_some() && shaders.has_hw_variants();
+        let binding_signature = reflect_wavefront(&shaders, with_hw)?;
         let frame_count = crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
 
         let set1_bindings = layout_bindings_for_set(&binding_signature, 1, &[])?;
@@ -358,6 +422,11 @@ impl Wavefront {
         let pipeline_layout = device.create_pipeline_layout(&layout_info, None)?;
 
         let pipelines = Pipelines::create(device, pipeline_layout, &shaders)?;
+        let pipelines_hw = if with_hw {
+            HwPipelines::create(device, pipeline_layout, &shaders)?
+        } else {
+            None
+        };
 
         // set 2 is per frame in flight (its prev-camera UBO is host-written
         // once the frame fence signals); set 1 is a single instance
@@ -430,6 +499,8 @@ impl Wavefront {
             set1,
             set2,
             pipelines,
+            pipelines_hw,
+            tlas: if with_hw { tlas } else { None },
             buffers,
             restir,
             lut_e_ggx,
@@ -521,6 +592,22 @@ impl Wavefront {
         ];
         device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);
 
+        // TLAS at binding 19 for the HW ray-query kernels
+        if let Some(tlas) = self.tlas {
+            let structures = [tlas];
+            let mut accel_info = vk::WriteDescriptorSetAccelerationStructureKHR::builder()
+                .acceleration_structures(&structures);
+            let write = vk::WriteDescriptorSet::builder()
+                .dst_set(self.set1)
+                .dst_binding(19)
+                .dst_array_element(0)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
+            let mut write = write.push_next(&mut accel_info).build();
+            // descriptorCount comes from the pNext chain length for AS writes
+            write.descriptor_count = 1;
+            device.update_descriptor_sets(&[write], &[] as &[vk::CopyDescriptorSet]);
+        }
+
         // set 2: shared reservoirs + this slot's prev-camera UBO
         let r_prev = whole(&self.restir.r_prev);
         let r_tmp = whole(&self.restir.r_tmp);
@@ -549,7 +636,8 @@ impl Wavefront {
     /// Swap in freshly compiled kernels (hot reload). The merged set-1
     /// interface must be unchanged; LUTs are re-baked on the next frame.
     pub unsafe fn rebuild_pipelines(&mut self, device: &Device, set: &PtShaderSet) -> Result<()> {
-        let reflected = reflect_wavefront(set)?;
+        let with_hw = self.tlas.is_some();
+        let reflected = reflect_wavefront(set, with_hw)?;
         if reflected != self.binding_signature {
             bail!(
                 "wavefront binding interface changed; keeping current pipelines.\n  reloaded: {reflected:?}\n  expected: {:?}",
@@ -557,8 +645,17 @@ impl Wavefront {
             );
         }
         let new_pipelines = Pipelines::create(device, self.pipeline_layout, set)?;
+        let new_pipelines_hw = if with_hw {
+            HwPipelines::create(device, self.pipeline_layout, set)?
+        } else {
+            None
+        };
         self.pipelines.destroy(device);
         self.pipelines = new_pipelines;
+        if let Some(hw) = &mut self.pipelines_hw {
+            hw.destroy(device);
+        }
+        self.pipelines_hw = new_pipelines_hw;
         self.luts_baked = false;
         Ok(())
     }
@@ -576,7 +673,19 @@ impl Wavefront {
         frame_index: usize,
         restir_enabled: bool,
         history_valid: bool,
+        max_bounces: u32,
+        use_hw_rq: bool,
+        timer: &mut StageTimer,
     ) {
+        // HW ray-query kernel substitutions (same layout, same queues)
+        let hw = if use_hw_rq {
+            self.pipelines_hw.as_ref()
+        } else {
+            None
+        };
+        let intersect_pipeline = hw.map_or(self.pipelines.intersect, |p| p.intersect);
+        let shadow_pipeline = hw.map_or(self.pipelines.shadow, |p| p.shadow);
+        let restir_temporal_pipeline = hw.map_or(self.pipelines.restir_temporal, |p| p.restir_temporal);
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let transfer = vk::PipelineStageFlags::TRANSFER;
         let indirect = vk::PipelineStageFlags::DRAW_INDIRECT;
@@ -628,6 +737,7 @@ impl Wavefront {
             device.cmd_dispatch(cb, LUT_SIZE / 8, LUT_SIZE / 8, LUT_SIZE + 1);
             barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
             self.luts_baked = true;
+            timer.stamp(device, cb, frame_index, StageTag::LutBake);
         }
 
         // raygen fills the path SoA, identity-fills queue A, and (thread 0)
@@ -640,27 +750,12 @@ impl Wavefront {
             vk::AccessFlags::SHADER_WRITE,
             shader_rw_indirect,
         );
+        timer.stamp(device, cb, frame_index, StageTag::Raygen);
 
         let headers = self.buffers.headers.buffer;
-        for bounce in 0..MAX_BOUNCES {
+        for bounce in 0..max_bounces.clamp(1, MAX_BOUNCES) {
             let cur = (bounce & 1) as u64;
             let nxt = 1 - cur;
-
-            if bounce > 0 {
-                // reset the producer queue + shadow queue counts; groups_y/z
-                // stay 1 from raygen's header init
-                for header in [nxt, HEADER_SHADOW] {
-                    let base = header * HEADER_STRIDE;
-                    device.cmd_fill_buffer(cb, headers, base + HEADER_GROUPS_X, 4, 0);
-                    device.cmd_fill_buffer(cb, headers, base + HEADER_COUNT, 4, 0);
-                }
-                barrier(
-                    transfer,
-                    compute | indirect,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    shader_rw_indirect,
-                );
-            }
 
             let push = [bounce, flags];
             device.cmd_push_constants(
@@ -671,9 +766,38 @@ impl Wavefront {
                 bytemuck_bytes(&push),
             );
 
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.intersect);
-            device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE);
-            barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, intersect_pipeline);
+            device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE + HEADER_INDIRECT);
+
+            if bounce > 0 {
+                // Reset the producer + shadow queue headers (count+groups_x;
+                // groups_y/z stay 1 from raygen's init). Recorded after
+                // intersect so the fills overlap it: they touch only [nxt] and
+                // [shadow], which intersect neither reads nor writes. The
+                // WAR against the previous bounce's shade/shadow reads of
+                // these headers is ordered by the post-shadow barrier below
+                // (dst stage TRANSFER).
+                for header in [nxt, HEADER_SHADOW] {
+                    let base = header * HEADER_STRIDE;
+                    device.cmd_fill_buffer(
+                        cb,
+                        headers,
+                        base + HEADER_RESET_OFFSET,
+                        HEADER_RESET_SIZE,
+                        0,
+                    );
+                }
+            }
+
+            // intersect's path_hit -> restir/shade, and the header fills ->
+            // shade's queue pushes, in one merged barrier
+            barrier(
+                compute | transfer,
+                compute,
+                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                shader_rw,
+            );
+            timer.stamp(device, cb, frame_index, StageTag::Intersect(bounce));
 
             if bounce == 0 && restir_enabled {
                 // ReSTIR DI on the primary hits: temporal (RIS + history,
@@ -681,13 +805,10 @@ impl Wavefront {
                 // which shade0 consumes and next frame treats as history)
                 let gx = extent.x.div_ceil(8).max(1);
                 let gy = extent.y.div_ceil(8).max(1);
-                device.cmd_bind_pipeline(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipelines.restir_temporal,
-                );
+                device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, restir_temporal_pipeline);
                 device.cmd_dispatch(cb, gx, gy, 1);
                 barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+                timer.stamp(device, cb, frame_index, StageTag::RestirTemporal);
 
                 device.cmd_bind_pipeline(
                     cb,
@@ -696,35 +817,47 @@ impl Wavefront {
                 );
                 device.cmd_dispatch(cb, gx, gy, 1);
                 barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+                timer.stamp(device, cb, frame_index, StageTag::RestirSpatial);
             }
 
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.shade);
-            device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE);
+            device.cmd_dispatch_indirect(cb, headers, cur * HEADER_STRIDE + HEADER_INDIRECT);
             barrier(
                 compute,
                 compute | indirect,
                 vk::AccessFlags::SHADER_WRITE,
                 shader_rw_indirect,
             );
+            timer.stamp(device, cb, frame_index, StageTag::Shade(bounce));
 
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.shadow);
-            device.cmd_dispatch_indirect(cb, headers, HEADER_SHADOW * HEADER_STRIDE);
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, shadow_pipeline);
+            device.cmd_dispatch_indirect(cb, headers, HEADER_SHADOW * HEADER_STRIDE + HEADER_INDIRECT);
             // radiance visible to the next shade/accumulate; TRANSFER covers
-            // the write-after-read on the upcoming header fills
+            // the write-after-read on the next bounce's header fills
             barrier(
                 compute,
                 compute | transfer,
                 vk::AccessFlags::SHADER_WRITE,
                 shader_rw | vk::AccessFlags::TRANSFER_WRITE,
             );
+            timer.stamp(device, cb, frame_index, StageTag::Shadow(bounce));
         }
 
         device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.accumulate);
         device.cmd_dispatch(cb, extent.x.div_ceil(8).max(1), extent.y.div_ceil(8).max(1), 1);
+        timer.stamp(device, cb, frame_index, StageTag::Accumulate);
+    }
+
+    /// HW ray-query pipelines exist (device + shader support).
+    pub fn has_hw_pipelines(&self) -> bool {
+        self.pipelines_hw.is_some()
     }
 
     pub unsafe fn destroy(&mut self, device: &Device) {
         self.pipelines.destroy(device);
+        if let Some(hw) = &mut self.pipelines_hw {
+            hw.destroy(device);
+        }
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         device.destroy_descriptor_pool(self.pool, None);
         device.destroy_descriptor_set_layout(self.set1_layout, None);

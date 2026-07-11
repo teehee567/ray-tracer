@@ -1,3 +1,4 @@
+mod accel;
 mod descriptors;
 mod wavefront;
 
@@ -18,8 +19,11 @@ use crate::vulkan::core::image::{
 use crate::vulkan::core::pipeline::create_compute_pipeline;
 use crate::vulkan::core::reflect::{ReflectedBinding, reflect_descriptor_bindings};
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
+use crate::vulkan::utils::stage_timer::StageTimer;
 
+use accel::AccelStructures;
 use wavefront::Wavefront;
+pub use wavefront::MAX_BOUNCES;
 
 const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/pt_mega.spv");
 
@@ -36,6 +40,18 @@ pub struct PtShaderSet {
     pub lut_bake: Vec<u8>,
     pub restir_temporal: Vec<u8>,
     pub restir_spatial: Vec<u8>,
+    /// Hardware ray-query variants (-DPT_HW_RQ); None degrades to SW-only.
+    pub intersect_hw: Option<Vec<u8>>,
+    pub shadow_hw: Option<Vec<u8>>,
+    pub restir_temporal_hw: Option<Vec<u8>>,
+}
+
+impl PtShaderSet {
+    pub fn has_hw_variants(&self) -> bool {
+        self.intersect_hw.is_some()
+            && self.shadow_hw.is_some()
+            && self.restir_temporal_hw.is_some()
+    }
 }
 
 /// Which path tracer the compute submission runs this frame.
@@ -58,6 +74,8 @@ pub struct PathTracer {
     // hot reloads must preserve the reflected bindings
     binding_signature: Vec<ReflectedBinding>,
     wavefront: Wavefront,
+    /// BLAS/TLAS for hardware ray query; None without device support.
+    accel: Option<AccelStructures>,
     // each buffer is written after its frame fence signals
     pub uniform_buffers: Vec<Buffer>,
     pub ssbo: Buffer,
@@ -114,11 +132,13 @@ impl PathTracer {
             .collect::<Result<Vec<_>>>()?;
 
         let scene_sizes = buffer_sizes(scene);
-        // reserve a valid range for empty ssbo regions
-        let ssbo = Buffer::new_host(
+        // reserve a valid range for empty ssbo regions; device-local so BVH
+        // and triangle fetches hit VRAM, filled via staging in upload_scene
+        let ssbo = Buffer::new(
             ctx,
             scene_sizes.iter().sum::<u64>() + 4,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
 
         let texture_sampler = create_sampler(
@@ -186,7 +206,19 @@ impl PathTracer {
             descriptors::create_layout(&ctx.device, &binding_signature, textures.len())?;
         let (pipeline_layout, pipeline) =
             create_compute_pipeline(&ctx.device, descriptor_set_layout, PATH_TRACER_SPV)?;
-        let wavefront = Wavefront::new(ctx, descriptor_set_layout, extent)?;
+
+        // hardware ray query: BLAS/TLAS over the scene, when the device can
+        let accel = if ctx.ray_query_supported {
+            AccelStructures::build(ctx, scene)?
+        } else {
+            None
+        };
+        let wavefront = Wavefront::new(
+            ctx,
+            descriptor_set_layout,
+            extent,
+            accel.as_ref().map(|a| a.tlas),
+        )?;
         let descriptor_pool = descriptors::create_pool(
             &ctx.device,
             &binding_signature,
@@ -218,6 +250,7 @@ impl PathTracer {
             descriptor_sets,
             binding_signature,
             wavefront,
+            accel,
             uniform_buffers,
             ssbo,
             accumulator,
@@ -340,12 +373,28 @@ impl PathTracer {
             .write_restir_camera(device, frame_index, prev_origin, prev_rotation)
     }
 
-    pub unsafe fn upload_scene(&self, device: &Device, scene: &Scene) -> Result<()> {
+    pub unsafe fn upload_scene(&self, ctx: &VulkanContext, scene: &Scene) -> Result<()> {
         let sizes = buffer_sizes(scene);
         let total_size: u64 = sizes.iter().sum();
 
-        self.ssbo
-            .write_with(device, total_size, |ptr| scene.write_buffers(ptr))?;
+        // stage on the host, then copy into the device-local ssbo; only runs
+        // at startup and scene reload, where the device is already idle
+        if total_size > 0 {
+            let mut staging =
+                Buffer::new_host(ctx, total_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            staging.write_with(&ctx.device, total_size, |ptr| scene.write_buffers(ptr))?;
+
+            with_single_time(&ctx.device, ctx.command_pool, ctx.compute_queue, |cb| {
+                let region = vk::BufferCopy::builder()
+                    .src_offset(0)
+                    .dst_offset(0)
+                    .size(total_size);
+                ctx.device
+                    .cmd_copy_buffer(cb, staging.buffer, self.ssbo.buffer, &[region]);
+                Ok(())
+            })?;
+            staging.destroy(&ctx.device);
+        }
 
         info!(
             "uploaded scene, sizes: bvh({}), mat({}), tri({}), lights({}), emissive_tris({}), cdf({}), total {}",
@@ -365,6 +414,9 @@ impl PathTracer {
         mode: PtDispatch,
         restir_enabled: bool,
         history_valid: bool,
+        max_bounces: u32,
+        use_hw_rq: bool,
+        stage_timer: &mut StageTimer,
     ) -> Result<()> {
         let info = vk::CommandBufferBeginInfo::builder();
 
@@ -379,9 +431,11 @@ impl PathTracer {
             first_query,
         );
 
+        stage_timer.clear_slot(frame_index);
         if mode != PtDispatch::Off && render_extent.x > 0 && render_extent.y > 0 {
             match mode {
                 PtDispatch::Wavefront => {
+                    stage_timer.begin_slot(device, command_buffer, frame_index);
                     self.wavefront.record(
                         device,
                         command_buffer,
@@ -390,6 +444,9 @@ impl PathTracer {
                         frame_index,
                         restir_enabled,
                         history_valid,
+                        max_bounces,
+                        use_hw_rq,
+                        stage_timer,
                     );
                 }
                 PtDispatch::Megakernel => {
@@ -443,8 +500,16 @@ impl PathTracer {
         Ok(())
     }
 
+    /// HW ray-query pipelines are ready (device support + AS + shaders).
+    pub fn hw_ray_query_available(&self) -> bool {
+        self.accel.is_some() && self.wavefront.has_hw_pipelines()
+    }
+
     pub unsafe fn destroy(&mut self, device: &Device) {
         self.wavefront.destroy(device);
+        if let Some(accel) = &mut self.accel {
+            accel.destroy(device);
+        }
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         device.destroy_descriptor_pool(self.descriptor_pool, None);

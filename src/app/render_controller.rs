@@ -265,6 +265,7 @@ fn render_loop(
                 present_ms: perf.present_ms,
                 heatmap_ms: perf.heatmap_ms,
                 compositor_ms: perf.compositor_ms,
+                wavefront: renderer.wavefront_breakdown(),
             });
         }
 

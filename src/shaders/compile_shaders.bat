@@ -38,3 +38,9 @@ set SLANG_FLAGS=-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major
 "%SLANGC%" .\src\shaders\pt\kernels\lut_bake.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_lut_bake.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\restir_di_temporal.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_restir_di_temporal.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\restir_di_spatial.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_restir_di_spatial.spv" || exit /b 1
+
+:: Hardware ray-query variants (VK_KHR_ray_query, SPV_KHR_ray_query). Same
+:: kernels with -DPT_HW_RQ; selected at runtime when the device supports it.
+"%SLANGC%" .\src\shaders\pt\kernels\intersect.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_intersect_hw.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\shadow.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_shadow_hw.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\restir_di_temporal.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_restir_di_temporal_hw.spv" || exit /b 1

@@ -6,6 +6,9 @@ import layouts;
 import bindings;
 import bvh;
 import queues;
+#ifdef PT_HW_RQ
+import trace_hw;
+#endif
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -14,7 +17,12 @@ void main(uint3 tid: SV_DispatchThreadID) {
         return;
 
     ShadowRay r = shadow_queue[tid.x];
-    if (!trace_occluded(r.origin, r.dir, r.t_max)) {
+#ifdef PT_HW_RQ
+    bool occluded = trace_occluded_hw(r.origin, r.dir, r.t_max);
+#else
+    bool occluded = trace_occluded(r.origin, r.dir, r.t_max);
+#endif
+    if (!occluded) {
         float4 acc = path_radiance[r.pixel];
         path_radiance[r.pixel] = float4(acc.xyz + r.contribution, acc.w);
     }

@@ -154,8 +154,6 @@ fn map_descriptor_type(ty: &DescriptorType) -> Result<vk::DescriptorType> {
         DescriptorType::UniformBuffer() => vk::DescriptorType::UNIFORM_BUFFER,
         DescriptorType::StorageBuffer(_) => vk::DescriptorType::STORAGE_BUFFER,
         DescriptorType::InputAttachment(_) => vk::DescriptorType::INPUT_ATTACHMENT,
-        DescriptorType::AccelStruct() => {
-            bail!("Implement hardware ray tracing structures")
-        }
+        DescriptorType::AccelStruct() => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
     })
 }

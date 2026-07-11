@@ -2,6 +2,7 @@ use std::{ffi::c_void, mem, ptr};
 
 use anyhow::{Result, anyhow};
 use vulkanalia::prelude::v1_0::*;
+use vulkanalia::vk::DeviceV1_2;
 
 use super::context::VulkanContext;
 
@@ -62,9 +63,16 @@ impl Buffer {
         let buffer = ctx.device.create_buffer(&info, None)?;
 
         let requirements = ctx.device.get_buffer_memory_requirements(buffer);
-        let memory_info = vk::MemoryAllocateInfo::builder()
+        let mut memory_info = vk::MemoryAllocateInfo::builder()
             .allocation_size(requirements.size)
             .memory_type_index(get_memory_type_index(ctx, properties, requirements)?);
+
+        // device-address usage needs the matching allocation flag
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::builder()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
+            memory_info = memory_info.push_next(&mut flags_info);
+        }
 
         let memory = ctx.device.allocate_memory(&memory_info, None)?;
         ctx.device.bind_buffer_memory(buffer, memory, 0)?;
@@ -129,6 +137,12 @@ impl Buffer {
         self.write_with(device, size, |mapped| {
             ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast(), data.len());
         })
+    }
+
+    /// Requires SHADER_DEVICE_ADDRESS usage (Vulkan 1.2 bufferDeviceAddress).
+    pub unsafe fn device_address(&self, device: &Device) -> vk::DeviceAddress {
+        let info = vk::BufferDeviceAddressInfo::builder().buffer(self.buffer);
+        device.get_buffer_device_address(&info)
     }
 
     /// host visible: borrow the first `len` bytes of the persistent mapping
