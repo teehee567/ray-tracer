@@ -55,7 +55,23 @@ fn start_watcher(
             let relevant = events.iter().any(|event| {
                 matches!(
                     event.path.extension().and_then(|ext| ext.to_str()),
-                    Some("yaml" | "yml" | "obj")
+                    Some(
+                        "yaml"
+                            | "yml"
+                            | "obj"
+                            | "pbrt"
+                            | "ply"
+                            | "gz"
+                            | "png"
+                            | "jpg"
+                            | "jpeg"
+                            | "tga"
+                            | "tif"
+                            | "tiff"
+                            | "dds"
+                            | "exr"
+                            | "hdr",
+                    )
                 )
             });
             if relevant {

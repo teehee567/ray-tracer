@@ -21,6 +21,7 @@ impl Scene {
             "pyscene" => return Self::from_pyscene(path),
             "gltf" | "glb" => return Self::from_gltf(path),
             "xml" => return Self::from_mitsuba_xml(path),
+            "pbrt" => return Self::from_pbrt(path),
             _ => {}
         }
 

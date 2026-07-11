@@ -25,6 +25,7 @@ pub mod fbx;
 pub mod gltf;
 pub mod loader;
 pub mod mitsuba;
+pub mod pbrt;
 #[allow(dead_code)]
 pub mod weird;
 #[allow(dead_code)]
@@ -81,9 +82,7 @@ impl Default for TextureData {
             width: 1,
             height: 1,
             format: TextureFormat::R16G16B16A16F,
-            pixels: 0x3C00u16
-                .to_le_bytes()
-                .repeat(6 * 4),
+            pixels: 0x3C00u16.to_le_bytes().repeat(6 * 4),
         }
     }
 }
