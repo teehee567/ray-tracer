@@ -16,24 +16,6 @@ use crate::vulkan::core::context::VulkanContext;
 /// minAccelerationStructureScratchOffsetAlignment).
 const SCRATCH_ALIGN: u64 = 256;
 
-/// VkAccelerationStructureInstanceKHR with the exact C byte layout, kept as an
-/// explicit spec-layout struct so the bytes memcpy'd into the TLAS build input
-/// are locally auditable. ash's `vk::AccelerationStructureInstanceKHR` (with
-/// `Packed24_8`) is layout-correct and would be a valid drop-in.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct InstanceData {
-    /// row-major 3x4
-    transform: [[f32; 4]; 3],
-    /// instanceCustomIndex:24 | mask:8
-    custom_index_mask: u32,
-    /// instanceShaderBindingTableRecordOffset:24 | flags:8
-    sbt_offset_flags: u32,
-    acceleration_structure_reference: u64,
-}
-
-const _: () = assert!(std::mem::size_of::<InstanceData>() == 64);
-
 pub struct AccelStructures {
     pub tlas: vk::AccelerationStructureKHR,
     blas: vk::AccelerationStructureKHR,
@@ -135,16 +117,22 @@ impl AccelStructures {
             &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                 .acceleration_structure(blas),
         );
-        let instance = InstanceData {
-            transform: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-            ],
-            custom_index_mask: 0xff << 24,
-            sbt_offset_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw()
-                << 24,
-            acceleration_structure_reference: blas_address,
+        let instance = vk::AccelerationStructureInstanceKHR {
+            transform: vk::TransformMatrixKHR {
+                matrix: [
+                    1.0, 0.0, 0.0, 0.0, //
+                    0.0, 1.0, 0.0, 0.0, //
+                    0.0, 0.0, 1.0, 0.0,
+                ],
+            },
+            instance_custom_index_and_mask: vk::Packed24_8::new(0, 0xff),
+            instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                0,
+                vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8,
+            ),
+            acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                device_handle: blas_address,
+            },
         };
         let instance_buffer = Buffer::from_slice(
             ctx,
