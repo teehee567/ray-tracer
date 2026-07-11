@@ -1,12 +1,12 @@
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 pub unsafe fn allocate_command_buffers(
     device: &Device,
     command_pool: vk::CommandPool,
     count: u32,
 ) -> Result<Vec<vk::CommandBuffer>> {
-    let info = vk::CommandBufferAllocateInfo::builder()
+    let info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(count);
@@ -21,7 +21,7 @@ pub unsafe fn begin_single_time_commands(
     let command_buffer = allocate_command_buffers(device, command_pool, 1)?[0];
 
     let begin_info =
-        vk::CommandBufferBeginInfo::builder().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
     device.begin_command_buffer(command_buffer, &begin_info)?;
 
     Ok(command_buffer)
@@ -36,7 +36,7 @@ pub unsafe fn end_single_time_commands(
     device.end_command_buffer(command_buffer)?;
 
     let command_buffers = [command_buffer];
-    let submit = vk::SubmitInfo::builder().command_buffers(&command_buffers);
+    let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
     device.queue_submit(queue, &[submit], vk::Fence::null())?;
     device.queue_wait_idle(queue)?;
 

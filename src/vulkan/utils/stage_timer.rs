@@ -4,7 +4,7 @@
 //! included — which is exactly what we want to attribute).
 
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use crate::vulkan::core::commands::with_single_time;
 use crate::vulkan::core::context::VulkanContext;
@@ -55,7 +55,7 @@ impl StageTimer {
             .limits
             .timestamp_period;
         let query_count = frame_count as u32 * MAX_QUERIES_PER_SLOT;
-        let info = vk::QueryPoolCreateInfo::builder()
+        let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             .query_count(query_count);
         let query_pool = ctx.device.create_query_pool(&info, None)?;
@@ -129,22 +129,17 @@ impl StageTimer {
             return Ok(());
         }
         let count = tags.len() as u32 + 1;
-        let mut data = vec![0u8; count as usize * 8];
-        let status = device.get_query_pool_results(
+        let mut ticks = vec![0u64; count as usize];
+        match device.get_query_pool_results(
             self.query_pool,
             frame_index as u32 * MAX_QUERIES_PER_SLOT,
-            count,
-            &mut data,
-            8,
-            vk::QueryResultFlags::_64,
-        )?;
-        if status == vk::SuccessCode::NOT_READY {
-            return Ok(());
+            &mut ticks,
+            vk::QueryResultFlags::TYPE_64,
+        ) {
+            Ok(()) => {}
+            Err(vk::Result::NOT_READY) => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
-        let ticks: Vec<u64> = data
-            .chunks_exact(8)
-            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
-            .collect();
         let to_ms = self.period as f64 / 1_000_000.0;
 
         let mut out = StageBreakdown::default();

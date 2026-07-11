@@ -1,5 +1,5 @@
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::vk;
 
 use crate::vulkan::core::context::VulkanContext;
 use crate::vulkan::core::image::upload_pixels;

@@ -2,8 +2,8 @@ use std::mem::size_of;
 
 use anyhow::{Result, anyhow};
 use egui::TextureId;
+use ash::{Device, vk};
 use egui::epaint::{ClippedPrimitive, Primitive};
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::context::VulkanContext;

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use crate::vulkan::core::context::VulkanContext;
 use crate::vulkan::core::descriptors::{image_info, image_write};
@@ -25,7 +25,7 @@ pub unsafe fn create_gui_texture(
     size: [u32; 2],
 ) -> Result<GuiTexture> {
     let layouts = [layout];
-    let alloc_info = vk::DescriptorSetAllocateInfo::builder()
+    let alloc_info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
         .set_layouts(&layouts);
     let descriptor_set = ctx.device.allocate_descriptor_sets(&alloc_info)?[0];

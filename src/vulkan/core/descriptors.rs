@@ -1,11 +1,11 @@
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 pub unsafe fn create_descriptor_set_layout(
     device: &Device,
-    bindings: &[vk::DescriptorSetLayoutBinding],
+    bindings: &[vk::DescriptorSetLayoutBinding<'_>],
 ) -> Result<vk::DescriptorSetLayout> {
-    let info = vk::DescriptorSetLayoutCreateInfo::builder().bindings(bindings);
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
     Ok(device.create_descriptor_set_layout(&info, None)?)
 }
 
@@ -15,7 +15,7 @@ pub unsafe fn create_descriptor_pool(
     max_sets: u32,
     flags: vk::DescriptorPoolCreateFlags,
 ) -> Result<vk::DescriptorPool> {
-    let info = vk::DescriptorPoolCreateInfo::builder()
+    let info = vk::DescriptorPoolCreateInfo::default()
         .pool_sizes(pool_sizes)
         .max_sets(max_sets)
         .flags(flags);
@@ -29,7 +29,7 @@ pub unsafe fn allocate_descriptor_sets(
     count: usize,
 ) -> Result<Vec<vk::DescriptorSet>> {
     let layouts = vec![layout; count];
-    let info = vk::DescriptorSetAllocateInfo::builder()
+    let info = vk::DescriptorSetAllocateInfo::default()
         .descriptor_pool(pool)
         .set_layouts(&layouts);
     Ok(device.allocate_descriptor_sets(&info)?)
@@ -40,28 +40,25 @@ pub fn binding(
     ty: vk::DescriptorType,
     count: u32,
     stages: vk::ShaderStageFlags,
-) -> vk::DescriptorSetLayoutBinding {
-    vk::DescriptorSetLayoutBinding::builder()
+) -> vk::DescriptorSetLayoutBinding<'static> {
+    vk::DescriptorSetLayoutBinding::default()
         .binding(slot)
         .descriptor_type(ty)
         .descriptor_count(count)
         .stage_flags(stages)
-        .build()
 }
 
 pub fn pool_size(ty: vk::DescriptorType, count: u32) -> vk::DescriptorPoolSize {
-    vk::DescriptorPoolSize::builder()
-        .type_(ty)
+    vk::DescriptorPoolSize::default()
+        .ty(ty)
         .descriptor_count(count)
-        .build()
 }
 
 pub fn buffer_info(buffer: vk::Buffer, offset: u64, range: u64) -> vk::DescriptorBufferInfo {
-    vk::DescriptorBufferInfo::builder()
+    vk::DescriptorBufferInfo::default()
         .buffer(buffer)
         .offset(offset)
         .range(range)
-        .build()
 }
 
 pub fn image_info(
@@ -69,39 +66,36 @@ pub fn image_info(
     view: vk::ImageView,
     layout: vk::ImageLayout,
 ) -> vk::DescriptorImageInfo {
-    vk::DescriptorImageInfo::builder()
+    vk::DescriptorImageInfo::default()
         .sampler(sampler)
         .image_view(view)
         .image_layout(layout)
-        .build()
 }
 
-pub fn buffer_write(
+pub fn buffer_write<'a>(
     set: vk::DescriptorSet,
     binding: u32,
     ty: vk::DescriptorType,
-    infos: &[vk::DescriptorBufferInfo],
-) -> vk::WriteDescriptorSet {
-    vk::WriteDescriptorSet::builder()
+    infos: &'a [vk::DescriptorBufferInfo],
+) -> vk::WriteDescriptorSet<'a> {
+    vk::WriteDescriptorSet::default()
         .dst_set(set)
         .dst_binding(binding)
         .dst_array_element(0)
         .descriptor_type(ty)
         .buffer_info(infos)
-        .build()
 }
 
-pub fn image_write(
+pub fn image_write<'a>(
     set: vk::DescriptorSet,
     binding: u32,
     ty: vk::DescriptorType,
-    infos: &[vk::DescriptorImageInfo],
-) -> vk::WriteDescriptorSet {
-    vk::WriteDescriptorSet::builder()
+    infos: &'a [vk::DescriptorImageInfo],
+) -> vk::WriteDescriptorSet<'a> {
+    vk::WriteDescriptorSet::default()
         .dst_set(set)
         .dst_binding(binding)
         .dst_array_element(0)
         .descriptor_type(ty)
         .image_info(infos)
-        .build()
 }

@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use crate::vulkan::core::descriptors::{
     binding, create_descriptor_pool, create_descriptor_set_layout, pool_size,
@@ -55,13 +55,12 @@ pub(super) unsafe fn create_gui_pipeline_layout(
     device: &Device,
     descriptor_set_layout: vk::DescriptorSetLayout,
 ) -> Result<vk::PipelineLayout> {
-    let push_constant = vk::PushConstantRange::builder()
+    let push_constant = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::VERTEX)
         .offset(0)
-        .size(size_of::<[f32; 2]>() as u32)
-        .build();
+        .size(size_of::<[f32; 2]>() as u32);
     let set_layouts = [descriptor_set_layout];
-    let info = vk::PipelineLayoutCreateInfo::builder()
+    let info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(std::slice::from_ref(&push_constant));
     Ok(device.create_pipeline_layout(&info, None)?)
@@ -76,16 +75,14 @@ pub(super) unsafe fn create_gui_pipeline(
     let frag = create_shader_module(device, include_bytes!("../../shaders/out/gui.frag.spv"))?;
 
     let shaders = [
-        vk::PipelineShaderStageCreateInfo::builder()
+        vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert)
-            .name(b"main\0")
-            .build(),
-        vk::PipelineShaderStageCreateInfo::builder()
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(frag)
-            .name(b"main\0")
-            .build(),
+            .name(c"main"),
     ];
 
     let vertex_bindings = gui_vertex_bindings();
@@ -116,11 +113,10 @@ pub(super) unsafe fn create_gui_pipeline(
 }
 
 fn gui_vertex_bindings() -> [vk::VertexInputBindingDescription; 1] {
-    [vk::VertexInputBindingDescription::builder()
+    [vk::VertexInputBindingDescription::default()
         .binding(0)
         .stride(size_of::<GuiVertex>() as u32)
-        .input_rate(vk::VertexInputRate::VERTEX)
-        .build()]
+        .input_rate(vk::VertexInputRate::VERTEX)]
 }
 
 fn gui_vertex_attributes() -> [vk::VertexInputAttributeDescription; 3] {
@@ -128,29 +124,26 @@ fn gui_vertex_attributes() -> [vk::VertexInputAttributeDescription; 3] {
     let uv_offset = size_of::<[f32; 2]>() as u32;
     let color_offset = (size_of::<[f32; 2]>() * 2) as u32;
     [
-        vk::VertexInputAttributeDescription::builder()
+        vk::VertexInputAttributeDescription::default()
             .binding(0)
             .location(0)
             .format(vk::Format::R32G32_SFLOAT)
-            .offset(pos_offset)
-            .build(),
-        vk::VertexInputAttributeDescription::builder()
+            .offset(pos_offset),
+        vk::VertexInputAttributeDescription::default()
             .binding(0)
             .location(1)
             .format(vk::Format::R32G32_SFLOAT)
-            .offset(uv_offset)
-            .build(),
-        vk::VertexInputAttributeDescription::builder()
+            .offset(uv_offset),
+        vk::VertexInputAttributeDescription::default()
             .binding(0)
             .location(2)
             .format(vk::Format::R32G32B32A32_SFLOAT)
-            .offset(color_offset)
-            .build(),
+            .offset(color_offset),
     ]
 }
 
 fn alpha_blend_attachment() -> vk::PipelineColorBlendAttachmentState {
-    vk::PipelineColorBlendAttachmentState::builder()
+    vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(true)
         .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
         .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
@@ -164,5 +157,4 @@ fn alpha_blend_attachment() -> vk::PipelineColorBlendAttachmentState {
                 | vk::ColorComponentFlags::B
                 | vk::ColorComponentFlags::A,
         )
-        .build()
 }

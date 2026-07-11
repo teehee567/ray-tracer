@@ -1,5 +1,5 @@
+use ash::{Device, vk};
 use log::info;
-use vulkanalia::{prelude::v1_0::*, vk::KhrSwapchainExtensionDeviceCommands};
 use winit::window::Window;
 
 use anyhow::{Result, anyhow};
@@ -26,7 +26,7 @@ pub struct Swapchain {
 
 impl Swapchain {
     pub unsafe fn new(ctx: &VulkanContext, window: &Window) -> Result<Self> {
-        let support = SwapchainSupport::get(&ctx.instance, ctx.surface, ctx.physical_device)?;
+        let support = SwapchainSupport::get(&ctx.surface_ext, ctx.surface, ctx.physical_device)?;
 
         let required_usage = vk::ImageUsageFlags::STORAGE
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -65,13 +65,13 @@ impl Swapchain {
     /// rebuild swapchain size stuff
     pub unsafe fn recreate(&mut self, ctx: &VulkanContext, width: u32, height: u32) -> Result<()> {
         ctx.device.device_wait_idle()?;
-        self.destroy_size_dependent(&ctx.device);
+        self.destroy_size_dependent(ctx);
         self.rebuild(ctx, width, height)
     }
 
     unsafe fn rebuild(&mut self, ctx: &VulkanContext, width: u32, height: u32) -> Result<()> {
         let device = &ctx.device;
-        let support = SwapchainSupport::get(&ctx.instance, ctx.surface, ctx.physical_device)?;
+        let support = SwapchainSupport::get(&ctx.surface_ext, ctx.surface, ctx.physical_device)?;
 
         let surface_format = get_surface_format(&support.formats);
         let present_mode = get_present_mode(&support.present_modes);
@@ -114,7 +114,7 @@ impl Swapchain {
             vk::SharingMode::EXCLUSIVE
         };
 
-        let swapchain_info = vk::SwapchainCreateInfoKHR::builder()
+        let swapchain_info = vk::SwapchainCreateInfoKHR::default()
             .surface(ctx.surface)
             .min_image_count(image_count)
             .image_format(format)
@@ -130,26 +130,26 @@ impl Swapchain {
             .clipped(true)
             .old_swapchain(vk::SwapchainKHR::null());
 
-        let swapchain = device.create_swapchain_khr(&swapchain_info, None)?;
+        let swapchain = ctx.swapchain_ext.create_swapchain(&swapchain_info, None)?;
         info!("Created Swapchain: {:?}", swapchain);
 
-        let images = device.get_swapchain_images_khr(swapchain)?;
+        let images = ctx.swapchain_ext.get_swapchain_images(swapchain)?;
         info!("Created {} Swapchain Images: {:?}", images.len(), images);
         let image_layouts = vec![vk::ImageLayout::UNDEFINED; images.len()];
 
         let image_views = images
             .iter()
             .map(|i| {
-                let subresource_range = vk::ImageSubresourceRange::builder()
+                let subresource_range = vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .base_mip_level(0)
                     .level_count(1)
                     .base_array_layer(0)
                     .layer_count(1);
 
-                let info = vk::ImageViewCreateInfo::builder()
+                let info = vk::ImageViewCreateInfo::default()
                     .image(*i)
-                    .view_type(vk::ImageViewType::_2D)
+                    .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
                     .subresource_range(subresource_range);
 
@@ -160,7 +160,7 @@ impl Swapchain {
         let mut framebuffers = Vec::with_capacity(image_views.len());
         for &view in &image_views {
             let attachments = [view];
-            let info = vk::FramebufferCreateInfo::builder()
+            let info = vk::FramebufferCreateInfo::default()
                 .render_pass(self.render_pass)
                 .attachments(&attachments)
                 .width(extent.width)
@@ -180,23 +180,23 @@ impl Swapchain {
     }
 
     /// drop swapchain size stuff
-    unsafe fn destroy_size_dependent(&mut self, device: &Device) {
+    unsafe fn destroy_size_dependent(&mut self, ctx: &VulkanContext) {
         for &framebuffer in &self.framebuffers {
-            device.destroy_framebuffer(framebuffer, None);
+            ctx.device.destroy_framebuffer(framebuffer, None);
         }
         self.framebuffers.clear();
         for &view in &self.image_views {
-            device.destroy_image_view(view, None);
+            ctx.device.destroy_image_view(view, None);
         }
         self.image_views.clear();
-        device.destroy_swapchain_khr(self.swapchain, None);
+        ctx.swapchain_ext.destroy_swapchain(self.swapchain, None);
         self.image_layouts.clear();
     }
 
-    pub unsafe fn destroy(&mut self, device: &Device) {
-        self.destroy_size_dependent(device);
-        device.destroy_render_pass(self.render_pass, None);
-        device.destroy_render_pass(self.render_pass_clear, None);
+    pub unsafe fn destroy(&mut self, ctx: &VulkanContext) {
+        self.destroy_size_dependent(ctx);
+        ctx.device.destroy_render_pass(self.render_pass, None);
+        ctx.device.destroy_render_pass(self.render_pass_clear, None);
     }
 }
 
@@ -228,16 +228,16 @@ fn pick_extent(capabilities: &vk::SurfaceCapabilitiesKHR, width: u32, height: u3
     if capabilities.current_extent.width != u32::MAX {
         capabilities.current_extent
     } else {
-        vk::Extent2D::builder()
-            .width(width.clamp(
+        vk::Extent2D {
+            width: width.clamp(
                 capabilities.min_image_extent.width,
                 capabilities.max_image_extent.width,
-            ))
-            .height(height.clamp(
+            ),
+            height: height.clamp(
                 capabilities.min_image_extent.height,
                 capabilities.max_image_extent.height,
-            ))
-            .build()
+            ),
+        }
     }
 }
 
@@ -255,9 +255,9 @@ unsafe fn create_render_pass(device: &Device, format: vk::Format, clear: bool) -
         )
     };
 
-    let color_attachment = vk::AttachmentDescription::builder()
+    let color_attachment = vk::AttachmentDescription::default()
         .format(format)
-        .samples(vk::SampleCountFlags::_1)
+        .samples(vk::SampleCountFlags::TYPE_1)
         .load_op(load_op)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
@@ -267,18 +267,18 @@ unsafe fn create_render_pass(device: &Device, format: vk::Format, clear: bool) -
 
     // subpasses
 
-    let color_attachment_ref = vk::AttachmentReference::builder()
+    let color_attachment_ref = vk::AttachmentReference::default()
         .attachment(0)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
 
     let color_attachments = &[color_attachment_ref];
-    let subpass = vk::SubpassDescription::builder()
+    let subpass = vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(color_attachments);
 
     // dependencies
 
-    let dependency = vk::SubpassDependency::builder()
+    let dependency = vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
         .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
@@ -294,7 +294,7 @@ unsafe fn create_render_pass(device: &Device, format: vk::Format, clear: bool) -
     let attachments = &[color_attachment];
     let subpasses = &[subpass];
     let dependencies = &[dependency];
-    let info = vk::RenderPassCreateInfo::builder()
+    let info = vk::RenderPassCreateInfo::default()
         .attachments(attachments)
         .subpasses(subpasses)
         .dependencies(dependencies);

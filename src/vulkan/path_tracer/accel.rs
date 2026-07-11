@@ -5,8 +5,7 @@
 //! `VulkanContext::ray_query_supported`.
 
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
-use vulkanalia::vk::KhrAccelerationStructureExtensionDeviceCommands;
+use ash::vk;
 
 use crate::scene::Scene;
 use crate::vulkan::core::buffer::Buffer;
@@ -17,11 +16,10 @@ use crate::vulkan::core::context::VulkanContext;
 /// minAccelerationStructureScratchOffsetAlignment).
 const SCRATCH_ALIGN: u64 = 256;
 
-/// VkAccelerationStructureInstanceKHR with the exact C byte layout. Do NOT
-/// use vulkanalia 0.35's `AccelerationStructureInstanceKHR` here: its repr(C)
-/// field order puts `acceleration_structure_reference` at offset 48 where the
-/// spec has the customIndex/mask dword, so the GPU reads a zero cull mask and
-/// a garbage BLAS pointer (= every ray misses).
+/// VkAccelerationStructureInstanceKHR with the exact C byte layout, kept as an
+/// explicit spec-layout struct so the bytes memcpy'd into the TLAS build input
+/// are locally auditable. ash's `vk::AccelerationStructureInstanceKHR` (with
+/// `Packed24_8`) is layout-correct and would be a valid drop-in.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InstanceData {
@@ -33,6 +31,8 @@ struct InstanceData {
     sbt_offset_flags: u32,
     acceleration_structure_reference: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<InstanceData>() == 64);
 
 pub struct AccelStructures {
     pub tlas: vk::AccelerationStructureKHR,
@@ -48,6 +48,10 @@ impl AccelStructures {
             return Ok(None);
         }
         let device = &ctx.device;
+        let accel_ext = ctx
+            .accel_ext
+            .as_ref()
+            .expect("AccelStructures::build requires ray query support");
         let tri_count = triangles.len() as u32;
 
         // tightly packed positions, 3 consecutive vertices per primitive
@@ -70,33 +74,30 @@ impl AccelStructures {
         // --- BLAS geometry -------------------------------------------------
         // NOT flagged OPAQUE: the occlusion query loop must see candidates to
         // reproduce the spec_trans shadow passthrough (bvh.slang semantics).
-        let blas_triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::builder()
+        let blas_triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
             .vertex_format(vk::Format::R32G32B32_SFLOAT)
             .vertex_data(vk::DeviceOrHostAddressConstKHR {
                 device_address: vertex_buffer.device_address(device),
             })
             .vertex_stride(12)
             .max_vertex(tri_count * 3 - 1)
-            .index_type(vk::IndexType::NONE_KHR)
-            .build();
-        let blas_geometry = vk::AccelerationStructureGeometryKHR::builder()
+            .index_type(vk::IndexType::NONE_KHR);
+        let blas_geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
             .geometry(vk::AccelerationStructureGeometryDataKHR {
                 triangles: blas_triangles,
             })
-            .flags(vk::GeometryFlagsKHR::empty())
-            .build();
+            .flags(vk::GeometryFlagsKHR::empty());
         let blas_geometries = [blas_geometry];
 
-        let mut blas_info = vk::AccelerationStructureBuildGeometryInfoKHR::builder()
-            .type_(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+        let mut blas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&blas_geometries)
-            .build();
+            .geometries(&blas_geometries);
 
         let mut blas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        device.get_acceleration_structure_build_sizes_khr(
+        accel_ext.get_acceleration_structure_build_sizes(
             vk::AccelerationStructureBuildTypeKHR::DEVICE,
             &blas_info,
             &[tri_count],
@@ -110,11 +111,11 @@ impl AccelStructures {
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
-        let blas = device.create_acceleration_structure_khr(
-            &vk::AccelerationStructureCreateInfoKHR::builder()
+        let blas = accel_ext.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
                 .buffer(blas_buffer.buffer)
                 .size(blas_sizes.acceleration_structure_size)
-                .type_(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
+                .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL),
             None,
         )?;
 
@@ -130,8 +131,8 @@ impl AccelStructures {
         };
 
         // --- TLAS: one identity instance ------------------------------------
-        let blas_address = device.get_acceleration_structure_device_address_khr(
-            &vk::AccelerationStructureDeviceAddressInfoKHR::builder()
+        let blas_address = accel_ext.get_acceleration_structure_device_address(
+            &vk::AccelerationStructureDeviceAddressInfoKHR::default()
                 .acceleration_structure(blas),
         );
         let instance = InstanceData {
@@ -141,7 +142,7 @@ impl AccelStructures {
                 [0.0, 0.0, 1.0, 0.0],
             ],
             custom_index_mask: 0xff << 24,
-            sbt_offset_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.bits()
+            sbt_offset_flags: vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw()
                 << 24,
             acceleration_structure_reference: blas_address,
         };
@@ -155,29 +156,26 @@ impl AccelStructures {
             },
         )?;
 
-        let tlas_instances = vk::AccelerationStructureGeometryInstancesDataKHR::builder()
+        let tlas_instances = vk::AccelerationStructureGeometryInstancesDataKHR::default()
             .array_of_pointers(false)
             .data(vk::DeviceOrHostAddressConstKHR {
                 device_address: instance_buffer.device_address(device),
-            })
-            .build();
-        let tlas_geometry = vk::AccelerationStructureGeometryKHR::builder()
+            });
+        let tlas_geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::INSTANCES)
             .geometry(vk::AccelerationStructureGeometryDataKHR {
                 instances: tlas_instances,
-            })
-            .build();
+            });
         let tlas_geometries = [tlas_geometry];
 
-        let mut tlas_info = vk::AccelerationStructureBuildGeometryInfoKHR::builder()
-            .type_(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
+        let mut tlas_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
             .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&tlas_geometries)
-            .build();
+            .geometries(&tlas_geometries);
 
         let mut tlas_sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        device.get_acceleration_structure_build_sizes_khr(
+        accel_ext.get_acceleration_structure_build_sizes(
             vk::AccelerationStructureBuildTypeKHR::DEVICE,
             &tlas_info,
             &[1],
@@ -191,11 +189,11 @@ impl AccelStructures {
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
-        let tlas = device.create_acceleration_structure_khr(
-            &vk::AccelerationStructureCreateInfoKHR::builder()
+        let tlas = accel_ext.create_acceleration_structure(
+            &vk::AccelerationStructureCreateInfoKHR::default()
                 .buffer(tlas_buffer.buffer)
                 .size(tlas_sizes.acceleration_structure_size)
-                .type_(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
+                .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL),
             None,
         )?;
 
@@ -211,16 +209,13 @@ impl AccelStructures {
         };
 
         // --- build both in one submission -----------------------------------
-        let blas_range = vk::AccelerationStructureBuildRangeInfoKHR::builder()
-            .primitive_count(tri_count)
-            .build();
-        let tlas_range = vk::AccelerationStructureBuildRangeInfoKHR::builder()
-            .primitive_count(1)
-            .build();
+        let blas_range =
+            vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(tri_count);
+        let tlas_range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(1);
 
         with_single_time(device, ctx.command_pool, ctx.compute_queue, |cb| {
-            device.cmd_build_acceleration_structures_khr(cb, &[blas_info], &[&[blas_range]]);
-            let barrier = vk::MemoryBarrier::builder()
+            accel_ext.cmd_build_acceleration_structures(cb, &[blas_info], &[&[blas_range]]);
+            let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
                 .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
             device.cmd_pipeline_barrier(
@@ -232,7 +227,7 @@ impl AccelStructures {
                 &[] as &[vk::BufferMemoryBarrier],
                 &[] as &[vk::ImageMemoryBarrier],
             );
-            device.cmd_build_acceleration_structures_khr(cb, &[tlas_info], &[&[tlas_range]]);
+            accel_ext.cmd_build_acceleration_structures(cb, &[tlas_info], &[&[tlas_range]]);
             Ok(())
         })?;
 
@@ -256,11 +251,15 @@ impl AccelStructures {
         }))
     }
 
-    pub unsafe fn destroy(&mut self, device: &Device) {
-        device.destroy_acceleration_structure_khr(self.tlas, None);
-        device.destroy_acceleration_structure_khr(self.blas, None);
-        self.tlas_buffer.destroy(device);
-        self.blas_buffer.destroy(device);
+    pub unsafe fn destroy(&mut self, ctx: &VulkanContext) {
+        let accel_ext = ctx
+            .accel_ext
+            .as_ref()
+            .expect("AccelStructures exist only with ray query support");
+        accel_ext.destroy_acceleration_structure(self.tlas, None);
+        accel_ext.destroy_acceleration_structure(self.blas, None);
+        self.tlas_buffer.destroy(&ctx.device);
+        self.blas_buffer.destroy(&ctx.device);
     }
 }
 

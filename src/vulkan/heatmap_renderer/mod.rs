@@ -2,9 +2,9 @@ mod compositor;
 
 use std::slice;
 
+use ash::{Device, vk};
 use glam::Mat4;
 use log::info;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::{
     accelerators::visualiser::AccelVis,
@@ -137,7 +137,7 @@ impl HeatmapRenderer {
             anyhow::bail!(
                 "heatmap accumulation format {:?} is missing {:?} from {:?}",
                 format,
-                required - features,
+                required & !features,
                 features
             );
         }
@@ -169,7 +169,7 @@ impl HeatmapRenderer {
         image: &Image,
     ) -> Result<vk::Framebuffer> {
         let attachments: [vk::ImageView; 0] = [];
-        let info = vk::FramebufferCreateInfo::builder()
+        let info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
             .attachments(&attachments)
             .width(image.width)
@@ -279,14 +279,13 @@ impl HeatmapRenderer {
         device: &Device,
         set_layout: vk::DescriptorSetLayout,
     ) -> Result<vk::PipelineLayout> {
-        let push_constant = vk::PushConstantRange::builder()
+        let push_constant = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
-            .size(size_of::<Mat4>() as u32)
-            .build();
+            .size(size_of::<Mat4>() as u32);
 
         let set_layouts = [set_layout];
-        let info = vk::PipelineLayoutCreateInfo::builder()
+        let info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(slice::from_ref(&push_constant));
         Ok(device.create_pipeline_layout(&info, None)?)
@@ -358,7 +357,7 @@ impl HeatmapRenderer {
                 height: h,
             },
         };
-        let begin = vk::RenderPassBeginInfo::builder()
+        let begin = vk::RenderPassBeginInfo::default()
             .render_pass(self.heatmap_pass)
             .framebuffer(self.framebuffer)
             .render_area(area);
@@ -432,29 +431,25 @@ impl HeatmapRenderer {
         let frag = create_shader_module(device, include_bytes!("../../shaders/out/heatmap.frag.spv"))?;
 
         let shaders = [
-            vk::PipelineShaderStageCreateInfo::builder()
+            vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(vert)
-                .name(b"main\0")
-                .build(),
-            vk::PipelineShaderStageCreateInfo::builder()
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(frag)
-                .name(b"main\0")
-                .build(),
+                .name(c"main"),
         ];
 
-        let vertex_bindings = [vk::VertexInputBindingDescription::builder()
+        let vertex_bindings = [vk::VertexInputBindingDescription::default()
             .binding(0)
             .stride(size_of::<HeatmapVertex>() as u32)
-            .input_rate(vk::VertexInputRate::VERTEX)
-            .build()];
-        let vertex_attributes = [vk::VertexInputAttributeDescription::builder()
+            .input_rate(vk::VertexInputRate::VERTEX)];
+        let vertex_attributes = [vk::VertexInputAttributeDescription::default()
             .binding(0)
             .location(0)
             .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(0)
-            .build()];
+            .offset(0)];
 
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let blend_attachments = [];
@@ -483,12 +478,12 @@ impl HeatmapRenderer {
 
     unsafe fn create_render_pass(device: &Device) -> Result<vk::RenderPass> {
         let subpass =
-            vk::SubpassDescription::builder().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS);
+            vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS);
 
         let attachments: [vk::AttachmentDescription; 0] = [];
         let dependencies: [vk::SubpassDependency; 0] = [];
         let subpasses = &[subpass];
-        let info = vk::RenderPassCreateInfo::builder()
+        let info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)
             .subpasses(subpasses)
             .dependencies(&dependencies);

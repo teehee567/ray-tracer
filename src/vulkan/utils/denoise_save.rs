@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::vk;
 
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::commands::with_single_time;
@@ -66,7 +66,7 @@ unsafe fn capture_and_save(
 ) -> Result<()> {
     with_single_time(&ctx.device, ctx.command_pool, ctx.compute_queue, |cb| {
         // compute wrote these in GENERAL; make the writes visible to transfer
-        let barrier = vk::MemoryBarrier::builder()
+        let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
         ctx.device.cmd_pipeline_barrier(
@@ -79,25 +79,23 @@ unsafe fn capture_and_save(
             &[] as &[vk::ImageMemoryBarrier],
         );
 
-        let region = vk::BufferImageCopy::builder()
+        let region = vk::BufferImageCopy::default()
             .buffer_offset(0)
             .buffer_row_length(0)
             .buffer_image_height(0)
             .image_subresource(
-                vk::ImageSubresourceLayers::builder()
+                vk::ImageSubresourceLayers::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .mip_level(0)
                     .base_array_layer(0)
-                    .layer_count(1)
-                    .build(),
+                    .layer_count(1),
             )
             .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
             .image_extent(vk::Extent3D {
                 width,
                 height,
                 depth: 1,
-            })
-            .build();
+            });
 
         for (image, buffer) in [
             (inputs.accumulator, acc_buf),

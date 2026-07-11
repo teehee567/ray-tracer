@@ -3,9 +3,9 @@ mod descriptors;
 mod wavefront;
 
 use anyhow::Result;
+use ash::{Device, vk};
 use glam::UVec2;
 use log::info;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::scene::Scene;
 use crate::types::CameraBufferObject;
@@ -385,7 +385,7 @@ impl PathTracer {
             staging.write_with(&ctx.device, total_size, |ptr| scene.write_buffers(ptr))?;
 
             with_single_time(&ctx.device, ctx.command_pool, ctx.compute_queue, |cb| {
-                let region = vk::BufferCopy::builder()
+                let region = vk::BufferCopy::default()
                     .src_offset(0)
                     .dst_offset(0)
                     .size(total_size);
@@ -418,7 +418,7 @@ impl PathTracer {
         use_hw_rq: bool,
         stage_timer: &mut StageTimer,
     ) -> Result<()> {
-        let info = vk::CommandBufferBeginInfo::builder();
+        let info = vk::CommandBufferBeginInfo::default();
 
         device.begin_command_buffer(command_buffer, &info)?;
 
@@ -451,7 +451,7 @@ impl PathTracer {
                 }
                 PtDispatch::Megakernel => {
                     // serialize accumulator access across submissions
-                    let accumulate_barrier = vk::MemoryBarrier::builder()
+                    let accumulate_barrier = vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                         .dst_access_mask(
                             vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
@@ -505,10 +505,11 @@ impl PathTracer {
         self.accel.is_some() && self.wavefront.has_hw_pipelines()
     }
 
-    pub unsafe fn destroy(&mut self, device: &Device) {
+    pub unsafe fn destroy(&mut self, ctx: &VulkanContext) {
+        let device = &ctx.device;
         self.wavefront.destroy(device);
         if let Some(accel) = &mut self.accel {
-            accel.destroy(device);
+            accel.destroy(ctx);
         }
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline_layout(self.pipeline_layout, None);

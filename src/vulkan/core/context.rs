@@ -1,17 +1,11 @@
 use std::collections::HashSet;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_char, c_void};
 
 use anyhow::{Result, anyhow};
+use ash::{Device, Entry, Instance, vk};
 use log::{debug, error, info, trace, warn};
 use thiserror::Error;
-use vulkanalia::loader::{LIBRARY, LibloadingLoader};
-use vulkanalia::window as vk_window;
-use vulkanalia::{
-    prelude::v1_0::*,
-    vk::{
-        ExtDebugUtilsExtensionInstanceCommands, InstanceV1_1, KhrSurfaceExtensionInstanceCommands,
-    },
-};
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 use crate::vulkan::constants::{
@@ -41,16 +35,29 @@ pub struct VulkanContext {
     /// VK_KHR_acceleration_structure + VK_KHR_ray_query (+ bufferDeviceAddress)
     /// are present and enabled; hardware ray tracing is available.
     pub ray_query_supported: bool,
+    pub surface_ext: ash::khr::surface::Instance,
+    /// Some iff the debug messenger was created.
+    pub debug_utils_ext: Option<ash::ext::debug_utils::Instance>,
+    pub swapchain_ext: ash::khr::swapchain::Device,
+    /// Some iff ray_query_supported.
+    pub accel_ext: Option<ash::khr::acceleration_structure::Device>,
 }
 
 impl VulkanContext {
     pub unsafe fn new(window: &Window) -> Result<Self> {
-        let loader = LibloadingLoader::new(LIBRARY)?;
-        let entry = Entry::new(loader).map_err(|b| anyhow!("{}", b))?;
-        let (instance, messenger) = create_instance(window, &entry)?;
-        let surface = vk_window::create_surface(&instance, window, window)?;
-        let physical_device = pick_physical_device(&instance, surface)?;
-        let queue_indices = QueueFamilyIndices::get(&instance, surface, physical_device)?;
+        let entry = Entry::load()?;
+        let (instance, messenger, debug_utils_ext) = create_instance(window, &entry)?;
+        let surface_ext = ash::khr::surface::Instance::new(&entry, &instance);
+        let surface = ash_window::create_surface(
+            &entry,
+            &instance,
+            window.display_handle()?.as_raw(),
+            window.window_handle()?.as_raw(),
+            None,
+        )?;
+        let physical_device = pick_physical_device(&instance, &surface_ext, surface)?;
+        let queue_indices =
+            QueueFamilyIndices::get(&instance, &surface_ext, surface, physical_device)?;
         let ray_query_supported = check_ray_query_support(&instance, physical_device);
         info!("Hardware ray query support: {ray_query_supported}");
         let (device, compute_queue, present_queue) = create_logical_device(
@@ -60,6 +67,9 @@ impl VulkanContext {
             queue_indices,
             ray_query_supported,
         )?;
+        let swapchain_ext = ash::khr::swapchain::Device::new(&instance, &device);
+        let accel_ext = ray_query_supported
+            .then(|| ash::khr::acceleration_structure::Device::new(&instance, &device));
         let command_pool = create_command_pool(&device, queue_indices)?;
 
         Ok(Self {
@@ -74,17 +84,20 @@ impl VulkanContext {
             present_queue,
             command_pool,
             ray_query_supported,
+            surface_ext,
+            debug_utils_ext,
+            swapchain_ext,
+            accel_ext,
         })
     }
 
     pub unsafe fn destroy(&mut self) {
         self.device.destroy_command_pool(self.command_pool, None);
         self.device.destroy_device(None);
-        self.instance.destroy_surface_khr(self.surface, None);
+        self.surface_ext.destroy_surface(self.surface, None);
 
-        if self.messenger != vk::DebugUtilsMessengerEXT::null() {
-            self.instance
-                .destroy_debug_utils_messenger_ext(self.messenger, None);
+        if let Some(debug_utils) = &self.debug_utils_ext {
+            debug_utils.destroy_debug_utils_messenger(self.messenger, None);
         }
 
         self.instance.destroy_instance(None);
@@ -102,6 +115,7 @@ pub struct QueueFamilyIndices {
 impl QueueFamilyIndices {
     pub unsafe fn get(
         instance: &Instance,
+        surface_ext: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self> {
@@ -110,8 +124,8 @@ impl QueueFamilyIndices {
             println!("{:#?}", p);
             if p.queue_flags.contains(vk::QueueFlags::GRAPHICS)
                 && p.queue_flags.contains(vk::QueueFlags::COMPUTE)
-                && instance
-                    .get_physical_device_surface_support_khr(physical_device, i as u32, surface)
+                && surface_ext
+                    .get_physical_device_surface_support(physical_device, i as u32, surface)
                     .unwrap_or(false)
             {
                 Some((i as u32, p.queue_count))
@@ -142,39 +156,49 @@ pub struct SwapchainSupport {
 
 impl SwapchainSupport {
     pub unsafe fn get(
-        instance: &Instance,
+        surface_ext: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         physical_device: vk::PhysicalDevice,
     ) -> Result<Self> {
         Ok(Self {
-            capabilities: instance
-                .get_physical_device_surface_capabilities_khr(physical_device, surface)?,
-            formats: instance.get_physical_device_surface_formats_khr(physical_device, surface)?,
-            present_modes: instance
-                .get_physical_device_surface_present_modes_khr(physical_device, surface)?,
+            capabilities: surface_ext
+                .get_physical_device_surface_capabilities(physical_device, surface)?,
+            formats: surface_ext.get_physical_device_surface_formats(physical_device, surface)?,
+            present_modes: surface_ext
+                .get_physical_device_surface_present_modes(physical_device, surface)?,
         })
     }
+}
+
+unsafe fn instance_version(entry: &Entry) -> Result<u32> {
+    Ok(entry
+        .try_enumerate_instance_version()?
+        .unwrap_or(vk::API_VERSION_1_0))
 }
 
 unsafe fn create_instance(
     window: &Window,
     entry: &Entry,
-) -> Result<(Instance, vk::DebugUtilsMessengerEXT)> {
+) -> Result<(
+    Instance,
+    vk::DebugUtilsMessengerEXT,
+    Option<ash::ext::debug_utils::Instance>,
+)> {
     // app info
 
-    let application_info = vk::ApplicationInfo::builder()
-        .application_name(b"ray-tracer\0")
-        .application_version(vk::make_version(1, 0, 0))
-        .engine_name(b"No Engine\0")
-        .engine_version(vk::make_version(1, 0, 0))
-        .api_version(vk::make_version(1, 2, 0));
+    let application_info = vk::ApplicationInfo::default()
+        .application_name(c"ray-tracer")
+        .application_version(vk::make_api_version(0, 1, 0, 0))
+        .engine_name(c"No Engine")
+        .engine_version(vk::make_api_version(0, 1, 0, 0))
+        .api_version(vk::make_api_version(0, 1, 2, 0));
 
     // layers
 
-    let available_layers = entry
-        .enumerate_instance_layer_properties()?
+    let available_layer_props = entry.enumerate_instance_layer_properties()?;
+    let available_layers = available_layer_props
         .iter()
-        .map(|l| l.layer_name)
+        .filter_map(|l| l.layer_name_as_c_str().ok())
         .collect::<HashSet<_>>();
 
     let mut validation = VALIDATION_ENABLED;
@@ -195,74 +219,52 @@ unsafe fn create_instance(
         Vec::new()
     };
 
-    let mut validation_enables: Vec<*const u8> = Vec::new();
+    let mut validation_enables: Vec<*const c_char> = Vec::new();
     if validation {
         if VALIDATION_SYNC {
-            validation_enables.push(
-                c"VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
-                    .as_ptr()
-                    .cast(),
-            );
+            validation_enables
+                .push(c"VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT".as_ptr());
         }
         if VALIDATION_BEST_PRACTICES {
-            validation_enables.push(
-                c"VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT"
-                    .as_ptr()
-                    .cast(),
-            );
+            validation_enables.push(c"VK_VALIDATION_FEATURE_ENABLE_BEST_PRACTICES_EXT".as_ptr());
         }
         if VALIDATION_GPU_ASSISTED {
+            validation_enables.push(c"VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT".as_ptr());
             validation_enables.push(
-                c"VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT"
-                    .as_ptr()
-                    .cast(),
-            );
-            validation_enables.push(
-                c"VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT"
-                    .as_ptr()
-                    .cast(),
+                c"VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT".as_ptr(),
             );
         }
         if VALIDATION_DEBUG_PRINTF {
-            validation_enables.push(
-                c"VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT"
-                    .as_ptr()
-                    .cast(),
-            );
+            validation_enables.push(c"VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT".as_ptr());
         }
     }
 
     // extensions
 
-    let mut extensions = vk_window::get_required_instance_extensions(window)
-        .iter()
-        .map(|e| e.as_ptr())
-        .collect::<Vec<_>>();
+    let mut extensions =
+        ash_window::enumerate_required_extensions(window.display_handle()?.as_raw())?.to_vec();
 
     // macos portability since 1.3.216
-    let flags = if cfg!(target_os = "macos") && entry.version()? >= PORTABILITY_MACOS_VERSION {
+    let flags = if cfg!(target_os = "macos") && instance_version(entry)? >= PORTABILITY_MACOS_VERSION
+    {
         info!("Enabling extensions for macOS portability.");
-        extensions.push(
-            vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_EXTENSION
-                .name
-                .as_ptr(),
-        );
-        extensions.push(vk::KHR_PORTABILITY_ENUMERATION_EXTENSION.name.as_ptr());
+        extensions.push(ash::khr::get_physical_device_properties2::NAME.as_ptr());
+        extensions.push(ash::khr::portability_enumeration::NAME.as_ptr());
         vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR
     } else {
         vk::InstanceCreateFlags::empty()
     };
 
     if validation {
-        extensions.push(vk::EXT_DEBUG_UTILS_EXTENSION.name.as_ptr());
+        extensions.push(ash::ext::debug_utils::NAME.as_ptr());
         if !validation_enables.is_empty() {
-            extensions.push(vk::EXT_LAYER_SETTINGS_EXTENSION.name.as_ptr());
+            extensions.push(ash::ext::layer_settings::NAME.as_ptr());
         }
     }
 
     // create
 
-    let mut info = vk::InstanceCreateInfo::builder()
+    let mut info = vk::InstanceCreateInfo::default()
         .application_info(&application_info)
         .enabled_layer_names(&layers)
         .enabled_extension_names(&extensions)
@@ -270,26 +272,34 @@ unsafe fn create_instance(
 
     // INFO/VERBOSE callbacks have per-call CPU cost; RT_VALIDATION_VERBOSE restores them.
     let severity = if crate::vulkan::constants::VALIDATION_VERBOSE {
-        vk::DebugUtilsMessageSeverityFlagsEXT::all()
+        vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE
+            | vk::DebugUtilsMessageSeverityFlagsEXT::INFO
+            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+            | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
     } else {
         vk::DebugUtilsMessageSeverityFlagsEXT::WARNING | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
     };
-    let mut debug_info = vk::DebugUtilsMessengerCreateInfoEXT::builder()
+    let mut debug_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
         .message_severity(severity)
         .message_type(
             vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
                 | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
                 | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
         )
-        .user_callback(Some(debug_callback));
+        .pfn_user_callback(Some(debug_callback));
 
-    let validation_settings = [vk::LayerSettingEXT::builder()
-        .layer_name(b"VK_LAYER_KHRONOS_validation\0")
-        .setting_name(b"enables\0")
-        .values_string(&validation_enables)
-        .build()];
+    // "enables" is an array of enum-name strings, so p_values is an array of
+    // C-string pointers; ash's typed `values(&[u8])` setter can't express that.
+    let validation_settings = [vk::LayerSettingEXT {
+        p_layer_name: VALIDATION_LAYER.as_ptr(),
+        p_setting_name: c"enables".as_ptr(),
+        ty: vk::LayerSettingTypeEXT::STRING,
+        value_count: validation_enables.len() as u32,
+        p_values: validation_enables.as_ptr().cast(),
+        ..Default::default()
+    }];
     let mut layer_settings_info =
-        vk::LayerSettingsCreateInfoEXT::builder().settings(&validation_settings);
+        vk::LayerSettingsCreateInfoEXT::default().settings(&validation_settings);
 
     if validation {
         info = info.push_next(&mut debug_info);
@@ -302,23 +312,23 @@ unsafe fn create_instance(
 
     // messenger
 
-    let messenger = if validation {
-        instance.create_debug_utils_messenger_ext(&debug_info, None)?
+    if validation {
+        let debug_utils = ash::ext::debug_utils::Instance::new(entry, &instance);
+        let messenger = debug_utils.create_debug_utils_messenger(&debug_info, None)?;
+        Ok((instance, messenger, Some(debug_utils)))
     } else {
-        vk::DebugUtilsMessengerEXT::null()
-    };
-
-    Ok((instance, messenger))
+        Ok((instance, vk::DebugUtilsMessengerEXT::null(), None))
+    }
 }
 
-extern "system" fn debug_callback(
+unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     type_: vk::DebugUtilsMessageTypeFlagsEXT,
-    data: *const vk::DebugUtilsMessengerCallbackDataEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _: *mut c_void,
 ) -> vk::Bool32 {
     let data = unsafe { *data };
-    let message = unsafe { CStr::from_ptr(data.message) }.to_string_lossy();
+    let message = unsafe { CStr::from_ptr(data.p_message) }.to_string_lossy();
 
     if severity >= vk::DebugUtilsMessageSeverityFlagsEXT::ERROR {
         error!("({:?}) {}", type_, message);
@@ -335,18 +345,21 @@ extern "system" fn debug_callback(
 
 unsafe fn pick_physical_device(
     instance: &Instance,
+    surface_ext: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
 ) -> Result<vk::PhysicalDevice> {
     for physical_device in instance.enumerate_physical_devices()? {
         let properties = instance.get_physical_device_properties(physical_device);
+        let device_name = properties
+            .device_name_as_c_str()
+            .unwrap_or(c"<invalid name>")
+            .to_string_lossy();
 
-        if let Err(error) = check_physical_device(instance, surface, physical_device) {
-            warn!(
-                "Skipping physical device (`{}`): {}",
-                properties.device_name, error
-            );
+        if let Err(error) = check_physical_device(instance, surface_ext, surface, physical_device)
+        {
+            warn!("Skipping physical device (`{}`): {}", device_name, error);
         } else {
-            info!("Selected physical device (`{}`).", properties.device_name);
+            info!("Selected physical device (`{}`).", device_name);
             return Ok(physical_device);
         }
     }
@@ -356,13 +369,14 @@ unsafe fn pick_physical_device(
 
 unsafe fn check_physical_device(
     instance: &Instance,
+    surface_ext: &ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     physical_device: vk::PhysicalDevice,
 ) -> Result<()> {
-    QueueFamilyIndices::get(instance, surface, physical_device)?;
+    QueueFamilyIndices::get(instance, surface_ext, surface, physical_device)?;
     check_physical_device_extensions(instance, physical_device)?;
 
-    let support = SwapchainSupport::get(instance, surface, physical_device)?;
+    let support = SwapchainSupport::get(surface_ext, surface, physical_device)?;
     if support.formats.is_empty() || support.present_modes.is_empty() {
         return Err(anyhow!(SuitabilityError("Insufficient swapchain support.")));
     }
@@ -381,10 +395,10 @@ unsafe fn check_physical_device_extensions(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Result<()> {
-    let extensions = instance
-        .enumerate_device_extension_properties(physical_device, None)?
+    let extension_props = instance.enumerate_device_extension_properties(physical_device)?;
+    let extensions = extension_props
         .iter()
-        .map(|e| e.extension_name)
+        .filter_map(|e| e.extension_name_as_c_str().ok())
         .collect::<HashSet<_>>();
     if DEVICE_EXTENSIONS.iter().all(|e| extensions.contains(e)) {
         Ok(())
@@ -401,18 +415,22 @@ unsafe fn check_ray_query_support(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
 ) -> bool {
-    let extensions = match instance.enumerate_device_extension_properties(physical_device, None) {
-        Ok(props) => props.iter().map(|e| e.extension_name).collect::<HashSet<_>>(),
+    let extension_props = match instance.enumerate_device_extension_properties(physical_device) {
+        Ok(props) => props,
         Err(_) => return false,
     };
+    let extensions = extension_props
+        .iter()
+        .filter_map(|e| e.extension_name_as_c_str().ok())
+        .collect::<HashSet<_>>();
     if !RAY_QUERY_EXTENSIONS.iter().all(|e| extensions.contains(e)) {
         return false;
     }
 
-    let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::builder();
-    let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::builder();
-    let mut features12 = vk::PhysicalDeviceVulkan12Features::builder();
-    let mut features2 = vk::PhysicalDeviceFeatures2::builder()
+    let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+    let mut ray_query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut accel)
         .push_next(&mut ray_query)
         .push_next(&mut features12);
@@ -443,7 +461,7 @@ unsafe fn create_logical_device(
     let queue_infos = unique_indices
         .iter()
         .map(|i| {
-            vk::DeviceQueueCreateInfo::builder()
+            vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(*i)
                 .queue_priorities(queue_priorities)
         })
@@ -459,12 +477,12 @@ unsafe fn create_logical_device(
         extensions.extend(RAY_QUERY_EXTENSIONS.iter().map(|n| n.as_ptr()));
     }
 
-    if cfg!(target_os = "macos") && entry.version()? >= PORTABILITY_MACOS_VERSION {
-        extensions.push(vk::KHR_PORTABILITY_SUBSET_EXTENSION.name.as_ptr());
+    if cfg!(target_os = "macos") && instance_version(entry)? >= PORTABILITY_MACOS_VERSION {
+        extensions.push(ash::khr::portability_subset::NAME.as_ptr());
     }
 
     // Features
-    let features = vk::PhysicalDeviceFeatures::builder()
+    let features = vk::PhysicalDeviceFeatures::default()
         .sampler_anisotropy(true)
         .fragment_stores_and_atomics(true)
         .shader_storage_image_write_without_format(true)
@@ -472,7 +490,7 @@ unsafe fn create_logical_device(
         .shader_storage_image_array_dynamic_indexing(true);
 
     // Vulkan 1.2 features (including descriptor indexing)
-    let mut features12 = vk::PhysicalDeviceVulkan12Features::builder()
+    let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
         .runtime_descriptor_array(true)
         .descriptor_indexing(true)
         .descriptor_binding_uniform_buffer_update_after_bind(true)
@@ -487,15 +505,15 @@ unsafe fn create_logical_device(
         .buffer_device_address(ray_query);
 
     // Hardware ray-query feature chain (only pushed when supported).
-    let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::builder()
+    let mut accel_features = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
         .acceleration_structure(true);
     let mut ray_query_features =
-        vk::PhysicalDeviceRayQueryFeaturesKHR::builder().ray_query(true);
+        vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
 
     // Create. Note: device layers have been deprecated since Vulkan 1.0 — only instance
     // layers are used (the validation layer is already enabled at instance creation), so we
     // must not set enabled_layer_names here (enabledLayerCount must be 0).
-    let mut info = vk::DeviceCreateInfo::builder()
+    let mut info = vk::DeviceCreateInfo::default()
         .push_next(&mut features12)
         .queue_create_infos(&queue_infos)
         .enabled_extension_names(&extensions)
@@ -507,7 +525,7 @@ unsafe fn create_logical_device(
     }
 
     let device = instance.create_device(physical_device, &info, None)?;
-    info!("Created Logical Device, {:?}", device);
+    info!("Created Logical Device, {:?}", device.handle());
 
     // Queues
     let present_queue = device.get_device_queue(indices.present, 0);
@@ -525,7 +543,7 @@ unsafe fn create_command_pool(
     device: &Device,
     indices: QueueFamilyIndices,
 ) -> Result<vk::CommandPool> {
-    let info = vk::CommandPoolCreateInfo::builder()
+    let info = vk::CommandPoolCreateInfo::default()
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
         .queue_family_index(indices.graphics);
 

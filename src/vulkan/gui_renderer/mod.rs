@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use egui::TextureId;
+use ash::{Device, vk};
 use glam::UVec2;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
 use crate::vulkan::core::context::VulkanContext;

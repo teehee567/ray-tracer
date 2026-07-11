@@ -10,8 +10,8 @@
 //! saves ~2x the working set (~290 MB at 1080p).
 
 use anyhow::{Result, bail};
+use ash::{Device, vk};
 use glam::UVec2;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::commands::with_single_time;
@@ -410,13 +410,13 @@ impl Wavefront {
         let set1_layout = create_descriptor_set_layout(device, &set1_bindings)?;
         let set2_layout = create_descriptor_set_layout(device, &set2_bindings)?;
 
-        let push_range = vk::PushConstantRange::builder()
+        let push_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
             .size(8); // PtPush { bounce, flags } — queues.slang
         let set_layouts = [set0_layout, set1_layout, set2_layout];
         let push_ranges = [push_range];
-        let layout_info = vk::PipelineLayoutCreateInfo::builder()
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&set_layouts)
             .push_constant_ranges(&push_ranges);
         let pipeline_layout = device.create_pipeline_layout(&layout_info, None)?;
@@ -595,14 +595,14 @@ impl Wavefront {
         // TLAS at binding 19 for the HW ray-query kernels
         if let Some(tlas) = self.tlas {
             let structures = [tlas];
-            let mut accel_info = vk::WriteDescriptorSetAccelerationStructureKHR::builder()
+            let mut accel_info = vk::WriteDescriptorSetAccelerationStructureKHR::default()
                 .acceleration_structures(&structures);
-            let write = vk::WriteDescriptorSet::builder()
+            let write = vk::WriteDescriptorSet::default()
                 .dst_set(self.set1)
                 .dst_binding(19)
                 .dst_array_element(0)
                 .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR);
-            let mut write = write.push_next(&mut accel_info).build();
+            let mut write = write.push_next(&mut accel_info);
             // descriptorCount comes from the pNext chain length for AS writes
             write.descriptor_count = 1;
             device.update_descriptor_sets(&[write], &[] as &[vk::CopyDescriptorSet]);
@@ -694,7 +694,7 @@ impl Wavefront {
                        dst_stage: vk::PipelineStageFlags,
                        src_access: vk::AccessFlags,
                        dst_access: vk::AccessFlags| {
-            let mem = vk::MemoryBarrier::builder()
+            let mem = vk::MemoryBarrier::default()
                 .src_access_mask(src_access)
                 .dst_access_mask(dst_access);
             device.cmd_pipeline_barrier(

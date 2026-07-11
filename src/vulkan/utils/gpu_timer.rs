@@ -1,4 +1,4 @@
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use crate::fps_counter::FPSCounter;
 use crate::vulkan::core::commands::with_single_time;
@@ -22,7 +22,7 @@ impl GpuTimer {
             .get_physical_device_properties(ctx.physical_device)
             .limits
             .timestamp_period;
-        let info = vk::QueryPoolCreateInfo::builder()
+        let info = vk::QueryPoolCreateInfo::default()
             .query_type(vk::QueryType::TIMESTAMP)
             // neets * 2 because frame_count is amount of frames and 1 point for start and another for back
             .query_count(frame_count as u32 * 2);
@@ -57,21 +57,19 @@ impl GpuTimer {
     // reads a frame time
     pub unsafe fn read_slot(&mut self, device: &Device, frame_index: usize) -> Result<()> {
         let first_query = frame_index as u32 * 2;
-        let mut data = [0u8; 16];
-        let status = device.get_query_pool_results(
+        let mut data = [0u64; 2];
+        match device.get_query_pool_results(
             self.query_pool,
             first_query,
-            2,
             &mut data,
-            8,
-            vk::QueryResultFlags::_64,
-        )?;
-        // handle slot hasnt been written to yet
-        if status == vk::SuccessCode::NOT_READY {
-            return Ok(());
+            vk::QueryResultFlags::TYPE_64,
+        ) {
+            Ok(()) => {}
+            // handle slot hasnt been written to yet
+            Err(vk::Result::NOT_READY) => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
-        let start = u64::from_ne_bytes(data[0..8].try_into().unwrap());
-        let end = u64::from_ne_bytes(data[8..16].try_into().unwrap());
+        let [start, end] = data;
         let ms = end.wrapping_sub(start) as f64 * self.period as f64 / 1_000_000.0;
         self.fps_counter.push_ms(ms);
         Ok(())
