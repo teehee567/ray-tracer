@@ -15,7 +15,7 @@ struct BvhNode {                // 32 B; amt != 0 => leaf (idx = first tri, amt 
     uint amt;
 };
 
-struct Material {               // 96 B — the legacy Disney-parameter buffer
+struct Material {               // 112 B — the legacy Disney-parameter buffer
     float4 base_color;          // 0   (.w is AVec3 pad garbage — never read)
     float4 emission;            // 16
     float metallic;             // 32
@@ -33,7 +33,11 @@ struct Material {               // 96 B — the legacy Disney-parameter buffer
     uint base_color_tex;        // 80 (TEX_NONE = no texture)
     uint metallic_roughness_tex;
     uint normal_tex;
-    uint emission_tex;          // 92..96
+    uint emission_tex;          // 92
+    uint alpha_tex;             // 96 (cutout mask: sample .a; TEX_NONE = opaque)
+    uint _pad0;                 // 100..112
+    uint _pad1;
+    uint _pad2;
 };
 
 struct Triangle {               // 144 B (vec3[3] has 16-B stride in std430)

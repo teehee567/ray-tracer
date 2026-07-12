@@ -166,6 +166,13 @@ impl PathTracer {
                 &TextureDesc {
                     width: texture_data.width,
                     height: texture_data.height,
+                    // Data maps (normal, metallic-roughness) are linear and
+                    // must not be sRGB-decoded on sample.
+                    format: if texture_data.srgb {
+                        vk::Format::R8G8B8A8_SRGB
+                    } else {
+                        vk::Format::R8G8B8A8_UNORM
+                    },
                     ..Default::default()
                 },
             )?);

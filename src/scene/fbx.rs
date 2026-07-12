@@ -32,7 +32,7 @@ use crate::{
     SceneComponents, Triangle,
 };
 
-use super::{f32_to_f16_bits, Scene, TextureData, TextureFormat};
+use super::{Scene, TextureData, TextureFormat};
 
 /// UVs are authored bottom-left (Maya/FBX) but sampled top-left (Vulkan/DDS),
 /// so V is flipped on load.
@@ -411,7 +411,10 @@ fn build_materials(
             if role == TexRole::Unknown {
                 continue;
             }
-            let Some(index) = loader.intern(&name) else {
+            // Specular (occlusion/roughness/metal) and normal maps are data,
+            // not color — they must not be sRGB-decoded on sample.
+            let srgb = matches!(role, TexRole::BaseColor | TexRole::Emissive);
+            let Some(index) = loader.intern(&name, srgb) else {
                 continue;
             };
             match role {
@@ -514,8 +517,10 @@ fn texture_raw_name(tex: &ufbx::Texture) -> Option<String> {
 
 struct TextureLoader {
     scene_dir: PathBuf,
-    paths: Vec<PathBuf>,
-    index: HashMap<PathBuf, u32>,
+    // (path, srgb): color/emissive maps decode as sRGB, normal/specular maps
+    // hold data and must stay linear on the GPU
+    paths: Vec<(PathBuf, bool)>,
+    index: HashMap<(PathBuf, bool), u32>,
 }
 
 impl TextureLoader {
@@ -528,15 +533,17 @@ impl TextureLoader {
     }
 
     /// Resolve `raw_name` to a file on disk and return a stable texture index,
-    /// loading each unique file only once. `None` if the file can't be found.
-    fn intern(&mut self, raw_name: &str) -> Option<u32> {
+    /// loading each unique (file, color space) pair only once. `None` if the
+    /// file can't be found.
+    fn intern(&mut self, raw_name: &str, srgb: bool) -> Option<u32> {
         let resolved = resolve_texture(&self.scene_dir, raw_name)?;
-        if let Some(&i) = self.index.get(&resolved) {
+        let key = (resolved, srgb);
+        if let Some(&i) = self.index.get(&key) {
             return Some(i);
         }
         let i = self.paths.len() as u32;
-        self.index.insert(resolved.clone(), i);
-        self.paths.push(resolved);
+        self.index.insert(key.clone(), i);
+        self.paths.push(key);
         Some(i)
     }
 
@@ -545,11 +552,13 @@ impl TextureLoader {
     fn decode_all(&self) -> Vec<TextureData> {
         self.paths
             .par_iter()
-            .map(|path| {
-                load_texture_file(path).unwrap_or_else(|e| {
+            .map(|(path, srgb)| {
+                let mut texture = load_texture_file(path).unwrap_or_else(|e| {
                     eprintln!("  texture {} failed: {e:#}", path.display());
                     TextureData::default()
-                })
+                });
+                texture.srgb = *srgb;
+                texture
             })
             .collect()
     }
@@ -602,6 +611,7 @@ fn load_texture_file(path: &Path) -> Result<TextureData> {
         width,
         height,
         format: TextureFormat::R8G8B8A8,
+        srgb: true,
         pixels: rgba.into_raw(),
     })
 }
@@ -687,54 +697,12 @@ fn extract_call_arg(line: &str, func: &str) -> Option<String> {
 /// Radiance is scaled by the env-map intensity and kept linear, so the full
 /// HDR range survives into the shader.
 fn load_env_cubemap(env: &EnvMapSpec) -> Result<TextureData> {
-    const FACE: u32 = 256;
-
     let hdr = image::open(&env.path)
         .with_context(|| format!("open {}", env.path.display()))?
         .to_rgb32f();
-    let (hw, hh) = hdr.dimensions();
-
-    let sample = |dir: Vec3| -> [f32; 3] {
-        let d = dir.normalize_or_zero();
-        let u = 0.5 + d.z.atan2(d.x) / std::f32::consts::TAU;
-        let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
-        let x = ((u * hw as f32) as u32).min(hw - 1);
-        let y = ((v * hh as f32) as u32).min(hh - 1);
-        hdr.get_pixel(x, y).0
-    };
-
-    // Vulkan cube layer order: +X, -X, +Y, -Y, +Z, -Z.
-    let face_dir = |face: usize, s: f32, t: f32| -> Vec3 {
-        match face {
-            0 => Vec3::new(1.0, -t, -s),
-            1 => Vec3::new(-1.0, -t, s),
-            2 => Vec3::new(s, 1.0, t),
-            3 => Vec3::new(s, -1.0, -t),
-            4 => Vec3::new(s, -t, 1.0),
-            _ => Vec3::new(-s, -t, -1.0),
-        }
-    };
-
-    let mut pixels = Vec::with_capacity(6 * (FACE * FACE) as usize * 8);
-    for face in 0..6usize {
-        for y in 0..FACE {
-            for x in 0..FACE {
-                let s = (x as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
-                let t = (y as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
-                let c = sample(face_dir(face, s, t));
-                for ch in 0..3 {
-                    let lit = (c[ch] * env.intensity).max(0.0);
-                    pixels.extend_from_slice(&f32_to_f16_bits(lit).to_le_bytes());
-                }
-                pixels.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
-            }
-        }
-    }
-
-    Ok(TextureData {
-        width: FACE,
-        height: FACE,
-        format: TextureFormat::R16G16B16A16F,
-        pixels,
-    })
+    Ok(super::bake_env_cubemap(
+        &hdr,
+        Vec3::splat(env.intensity),
+        None,
+    ))
 }

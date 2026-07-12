@@ -27,6 +27,14 @@ pub struct Material {
     pub metallic_roughness_tex: Au32,
     pub normal_tex: Au32,
     pub emission_tex: Au32,
+    /// Cutout mask: the sampled texture's alpha drives geometry opacity
+    /// (pbrt `"texture alpha"`). u32::MAX = fully opaque.
+    pub alpha_tex: Au32,
+    // explicit tail padding: the GPU mirror in layouts.slang is byte-exact
+    // and BufferBuilder copies size_of::<Material>() (112 B) per entry
+    pub _pad0: Au32,
+    pub _pad1: Au32,
+    pub _pad2: Au32,
 }
 
 impl Default for Material {
@@ -52,6 +60,10 @@ impl Default for Material {
             metallic_roughness_tex: Au32(u32::MAX),
             normal_tex: Au32(u32::MAX),
             emission_tex: Au32(u32::MAX),
+            alpha_tex: Au32(u32::MAX),
+            _pad0: Au32(0),
+            _pad1: Au32(0),
+            _pad2: Au32(0),
         }
     }
 }

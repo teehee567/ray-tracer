@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
-use glam::{Mat4, Vec2, Vec3, camera::rh::view};
+use glam::{Mat3, Mat4, Vec2, Vec3, camera::rh::view};
 
 use crate::types::viewport_uv;
 use crate::{AMat4, AUVec2, AVec2, AVec3, Af32, Au32, Light, Material, SceneComponents, Triangle};
@@ -80,7 +80,9 @@ struct PbrtLoader {
     stack: Vec<AttrState>,
     named_materials: HashMap<String, u32>,
     texture_bindings: HashMap<String, TextureBinding>,
-    texture_paths: HashMap<PathBuf, u32>,
+    // keyed by (path, srgb): the same file can serve as both a color map
+    // (sRGB) and a data map (linear), which need distinct GPU formats
+    texture_paths: HashMap<(PathBuf, bool), u32>,
     scene_dir: Option<PathBuf>,
     include_stack: Vec<PathBuf>,
     warned: HashSet<String>,
@@ -294,7 +296,7 @@ impl PbrtLoader {
         match kind.as_str() {
             "imagemap" => {
                 if let Some(filename) = params.string_any(&["filename"]) {
-                    if let Some(index) = self.intern_texture(base_dir, &filename) {
+                    if let Some(index) = self.intern_texture(base_dir, &filename, true) {
                         self.texture_bindings.insert(
                             name,
                             TextureBinding {
@@ -405,6 +407,13 @@ impl PbrtLoader {
         );
 
         material.ior = Af32(params.f32_any(&["eta", "ior", "index"]).unwrap_or(1.45));
+        // pbrt's default conductor is copper (measured Cu eta/k); grey reads
+        // as unfinished metal, so approximate the tint instead.
+        let default_base = if kind.contains("conductor") {
+            Vec3::new(0.95, 0.64, 0.54)
+        } else {
+            Vec3::splat(0.8)
+        };
         material.base_colour = AVec3(
             params
                 .vec3_any(&[
@@ -415,7 +424,7 @@ impl PbrtLoader {
                     "Kd",
                     "color",
                 ])
-                .unwrap_or(Vec3::splat(0.8)),
+                .unwrap_or(default_base),
         );
 
         if let Some(binding) = self.bind_texture_param(
@@ -438,7 +447,8 @@ impl PbrtLoader {
         {
             material.normal_tex = Au32(binding.index);
         } else if let Some(path) = params.string_any(&["normalmap", "bumpmap"]) {
-            if let Some(index) = self.intern_texture(base_dir, &path) {
+            // Normal maps hold direction data, not color: upload linear.
+            if let Some(index) = self.intern_texture(base_dir, &path, false) {
                 material.normal_tex = Au32(index);
             }
         }
@@ -485,7 +495,7 @@ impl PbrtLoader {
         if let Some(binding) = self.texture_bindings.get(&texture_name).copied() {
             return Some(binding);
         }
-        self.intern_texture(base_dir, &texture_name)
+        self.intern_texture(base_dir, &texture_name, true)
             .map(|index| TextureBinding {
                 index,
                 scale: Vec3::ONE,
@@ -501,11 +511,12 @@ impl PbrtLoader {
                     .vec3_any(&["scale"])
                     .unwrap_or_else(|| Vec3::splat(params.f32_any(&["scale"]).unwrap_or(1.0)));
                 let l = params.vec3_any(&["L"]).unwrap_or(Vec3::ONE) * scale;
+                let world_from_light = light_rotation(self.state.transform);
                 if let Some(filename) = params.string_any(&["filename"]) {
                     if let Some(path) =
                         self.resolve_path(base_dir, &filename, &["exr", "hdr", "png", "jpg"])
                     {
-                        match load_env_cubemap(&path, l) {
+                        match load_env_cubemap(&path, l, world_from_light) {
                             Ok(skybox) => self.components.skybox = skybox,
                             Err(e) => {
                                 self.warn_once(format!(
@@ -541,7 +552,7 @@ impl PbrtLoader {
     fn parse_shape(&mut self, cursor: &mut Cursor, base_dir: &Path) -> Result<()> {
         let kind = cursor.value_string()?;
         let params = cursor.params()?;
-        let material_index = self.shape_material_index();
+        let material_index = self.shape_material_index(&params);
 
         match kind.as_str() {
             "plymesh" => {
@@ -607,17 +618,30 @@ impl PbrtLoader {
         Ok(())
     }
 
-    fn shape_material_index(&mut self) -> u32 {
-        let Some(emission) = self.state.area_light else {
+    /// Material for the shape being parsed. Area-light emission and a
+    /// per-shape `"texture alpha"` cutout both clone the bound material so
+    /// the override stays local to this shape.
+    fn shape_material_index(&mut self, params: &ParamList) -> u32 {
+        let alpha_tex = params
+            .texture_string_any(&["alpha"])
+            .and_then(|name| self.texture_bindings.get(&name).map(|b| b.index));
+        let emission = self.state.area_light;
+        if emission.is_none() && alpha_tex.is_none() {
             return self.state.material_index;
-        };
+        }
+
         let mut material = self
             .components
             .materials
             .get(self.state.material_index as usize)
             .copied()
             .unwrap_or_default();
-        material.emission = AVec3(emission);
+        if let Some(emission) = emission {
+            material.emission = AVec3(emission);
+        }
+        if let Some(alpha_tex) = alpha_tex {
+            material.alpha_tex = Au32(alpha_tex);
+        }
         let index = self.components.materials.len() as u32;
         self.components.materials.push(material);
         index
@@ -632,7 +656,7 @@ impl PbrtLoader {
         })
     }
 
-    fn intern_texture(&mut self, base_dir: &Path, raw: &str) -> Option<u32> {
+    fn intern_texture(&mut self, base_dir: &Path, raw: &str, srgb: bool) -> Option<u32> {
         let path = self.resolve_path(
             base_dir,
             raw,
@@ -640,15 +664,16 @@ impl PbrtLoader {
                 "png", "jpg", "jpeg", "tga", "tif", "tiff", "dds", "exr", "hdr",
             ],
         )?;
-        let key = normalize_existing_path(&path);
+        let key = (normalize_existing_path(&path), srgb);
         if let Some(&index) = self.texture_paths.get(&key) {
             return Some(index);
         }
 
-        let texture = load_texture_file(&key).unwrap_or_else(|e| {
-            self.warn_once(format!("texture {} failed: {e:#}", key.display()));
+        let mut texture = load_texture_file(&key.0).unwrap_or_else(|e| {
+            self.warn_once(format!("texture {} failed: {e:#}", key.0.display()));
             white_rgba_texture()
         });
+        texture.srgb = srgb;
         let index = self.components.textures.len() as u32;
         self.components.textures.push(texture);
         self.texture_paths.insert(key, index);
@@ -667,6 +692,7 @@ impl PbrtLoader {
             width: 1,
             height: 1,
             format: TextureFormat::R8G8B8A8,
+            srgb: true,
             pixels: rgba.to_vec(),
         });
         index
@@ -1693,6 +1719,7 @@ fn load_texture_file(path: &Path) -> Result<TextureData> {
         width,
         height,
         format: TextureFormat::R8G8B8A8,
+        srgb: true,
         pixels: rgba.into_raw(),
     })
 }
@@ -1702,56 +1729,24 @@ fn white_rgba_texture() -> TextureData {
         width: 1,
         height: 1,
         format: TextureFormat::R8G8B8A8,
+        srgb: true,
         pixels: vec![255, 255, 255, 255],
     }
 }
 
-fn load_env_cubemap(path: &Path, scale: Vec3) -> Result<TextureData> {
-    const FACE: u32 = 256;
-
+/// Bake an infinite-light image into the skybox cubemap. Parameterization
+/// (equal-area octahedral vs lat-long) and filtering live in
+/// [`super::bake_env_cubemap`]; `world_from_light` is the rotation part of
+/// the light's CTM.
+fn load_env_cubemap(
+    path: &Path,
+    scale: Vec3,
+    world_from_light: Option<Mat3>,
+) -> Result<TextureData> {
     let hdr = image::open(path)
         .with_context(|| format!("open {}", path.display()))?
         .to_rgb32f();
-    let (hw, hh) = hdr.dimensions();
-
-    let sample = |dir: Vec3| -> Vec3 {
-        let d = dir.normalize_or_zero();
-        let u = 0.5 + d.z.atan2(d.x) / std::f32::consts::TAU;
-        let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / std::f32::consts::PI;
-        let x = ((u * hw as f32) as u32).min(hw - 1);
-        let y = ((v * hh as f32) as u32).min(hh - 1);
-        Vec3::from(hdr.get_pixel(x, y).0)
-    };
-
-    let face_dir = |face: usize, s: f32, t: f32| -> Vec3 {
-        match face {
-            0 => Vec3::new(1.0, -t, -s),
-            1 => Vec3::new(-1.0, -t, s),
-            2 => Vec3::new(s, 1.0, t),
-            3 => Vec3::new(s, -1.0, -t),
-            4 => Vec3::new(s, -t, 1.0),
-            _ => Vec3::new(-s, -t, -1.0),
-        }
-    };
-
-    let mut pixels = Vec::with_capacity(6 * (FACE * FACE) as usize * 8);
-    for face in 0..6usize {
-        for y in 0..FACE {
-            for x in 0..FACE {
-                let s = (x as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
-                let t = (y as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
-                let c = sample(face_dir(face, s, t)) * scale;
-                write_f16_rgba(&mut pixels, c.max(Vec3::ZERO), 1.0);
-            }
-        }
-    }
-
-    Ok(TextureData {
-        width: FACE,
-        height: FACE,
-        format: TextureFormat::R16G16B16A16F,
-        pixels,
-    })
+    Ok(super::bake_env_cubemap(&hdr, scale, world_from_light))
 }
 
 fn constant_skybox(color: Vec3) -> TextureData {
@@ -1763,6 +1758,7 @@ fn constant_skybox(color: Vec3) -> TextureData {
         width: 1,
         height: 1,
         format: TextureFormat::R16G16B16A16F,
+        srgb: true,
         pixels,
     }
 }
@@ -1788,6 +1784,22 @@ fn light_emission(params: &ParamList) -> Vec3 {
 
 fn matrix_from_pbrt(values: &[f32; 16]) -> Mat4 {
     Mat4::from_cols_array(values)
+}
+
+/// Rotation part of a light's CTM (light-to-world), with scale stripped.
+/// None when the transform is identity-ish or degenerate.
+fn light_rotation(transform: Mat4) -> Option<Mat3> {
+    let m = Mat3::from_mat4(transform);
+    let rot = Mat3::from_cols(
+        m.x_axis.normalize_or_zero(),
+        m.y_axis.normalize_or_zero(),
+        m.z_axis.normalize_or_zero(),
+    );
+    if rot.determinant().abs() < 0.5 || rot.abs_diff_eq(Mat3::IDENTITY, 1e-6) {
+        None
+    } else {
+        Some(rot)
+    }
 }
 
 fn mix_material(a: Material, b: Material, amount: f32) -> Material {
@@ -1973,6 +1985,120 @@ end_header
         let mut loader = PbrtLoader::new();
         loader.parse_file(&root.join("scene.pbrt")).unwrap();
         assert_eq!(loader.components.triangles.len(), 1);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "raytracer_pbrt_{tag}_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn conductor_without_reflectance_defaults_to_copper() {
+        let root = unique_temp_dir("copper");
+        std::fs::write(
+            root.join("scene.pbrt"),
+            r#"
+WorldBegin
+MakeNamedMaterial "metal" "string type" "coatedconductor"
+MakeNamedMaterial "wall" "string type" "coateddiffuse"
+WorldEnd
+"#,
+        )
+        .unwrap();
+
+        let mut loader = PbrtLoader::new();
+        loader.parse_file(&root.join("scene.pbrt")).unwrap();
+
+        // index 0 is the loader's default material
+        let metal = loader.components.materials[1];
+        let wall = loader.components.materials[2];
+        assert!(
+            metal.base_colour.0.distance(Vec3::new(0.95, 0.64, 0.54)) < 1e-6,
+            "conductor base {:?}",
+            metal.base_colour.0
+        );
+        assert_eq!(metal.metallic.0, 1.0);
+        assert_eq!(wall.base_colour.0, Vec3::splat(0.8));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shape_texture_alpha_clones_material_with_cutout() {
+        let root = unique_temp_dir("alpha");
+        image::RgbaImage::new(4, 4)
+            .save(root.join("mask.png"))
+            .unwrap();
+        std::fs::write(
+            root.join("scene.pbrt"),
+            r#"
+WorldBegin
+Texture "alpha:mask" "float" "imagemap" "string filename" "mask.png"
+Shape "trianglemesh"
+    "texture alpha" "alpha:mask"
+    "integer indices" [0 1 2]
+    "point3 P" [0 0 0  1 0 0  0 1 0]
+Shape "trianglemesh"
+    "integer indices" [0 1 2]
+    "point3 P" [0 0 0  1 0 0  0 1 0]
+WorldEnd
+"#,
+        )
+        .unwrap();
+
+        let mut loader = PbrtLoader::new();
+        loader.parse_file(&root.join("scene.pbrt")).unwrap();
+
+        let masked = loader.components.materials
+            [loader.components.triangles[0].material_index.0 as usize];
+        let plain = loader.components.materials
+            [loader.components.triangles[1].material_index.0 as usize];
+        assert_ne!(masked.alpha_tex.0, u32::MAX, "cutout must bind alpha_tex");
+        assert_eq!(plain.alpha_tex.0, u32::MAX, "plain shape stays opaque");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn normal_maps_intern_linear_alongside_srgb_color_use() {
+        let root = unique_temp_dir("srgb");
+        image::RgbaImage::new(4, 4).save(root.join("tex.png")).unwrap();
+        std::fs::write(
+            root.join("scene.pbrt"),
+            r#"
+WorldBegin
+Texture "colortex" "spectrum" "imagemap" "string filename" "tex.png"
+MakeNamedMaterial "m" "string type" "coateddiffuse"
+    "texture reflectance" "colortex"
+    "string normalmap" "tex.png"
+WorldEnd
+"#,
+        )
+        .unwrap();
+
+        let mut loader = PbrtLoader::new();
+        loader.parse_file(&root.join("scene.pbrt")).unwrap();
+
+        let mat = loader.components.materials[1];
+        assert_ne!(mat.base_color_tex.0, u32::MAX);
+        assert_ne!(mat.normal_tex.0, u32::MAX);
+        assert_ne!(
+            mat.base_color_tex.0, mat.normal_tex.0,
+            "same file, different color spaces => two textures"
+        );
+        assert!(loader.components.textures[mat.base_color_tex.0 as usize].srgb);
+        assert!(!loader.components.textures[mat.normal_tex.0 as usize].srgb);
 
         std::fs::remove_dir_all(root).unwrap();
     }

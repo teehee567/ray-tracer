@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use glam::{Mat4, UVec2, Vec2, Vec3, Vec4, camera::rh::view};
@@ -152,7 +153,26 @@ impl Scene {
 
         scene.components.camera = camera_sponza();
 
-        scene.load_textures(&images)?;
+        // Normal and metallic-roughness maps are data, not color, and must
+        // upload linear. Classify each image by how materials reference it.
+        let mut color_usage = HashSet::new();
+        let mut data_usage = HashSet::new();
+        for material in gltf.materials() {
+            let pbr = material.pbr_metallic_roughness();
+            if let Some(t) = pbr.base_color_texture() {
+                color_usage.insert(t.texture().source().index());
+            }
+            if let Some(t) = material.emissive_texture() {
+                color_usage.insert(t.texture().source().index());
+            }
+            if let Some(t) = pbr.metallic_roughness_texture() {
+                data_usage.insert(t.texture().source().index());
+            }
+            if let Some(t) = material.normal_texture() {
+                data_usage.insert(t.texture().source().index());
+            }
+        }
+        let linear_remap = scene.load_textures(&images, &color_usage, &data_usage)?;
 
         // Process the default scene or first available scene
         let gltf_scene = gltf
@@ -161,7 +181,7 @@ impl Scene {
             .ok_or_else(|| anyhow!("No scenes found in GLTF file"))?;
 
         // Process all scenes
-        scene.process_gltf_scene(&gltf_scene, &buffers, &images)?;
+        scene.process_gltf_scene(&gltf_scene, &buffers, &linear_remap)?;
         println!("Triangles: {}", scene.components.triangles.len());
 
         scene.build_bvh();
@@ -220,10 +240,18 @@ impl Scene {
         found.then_some((min, max))
     }
 
-    fn load_textures(&mut self, images: &[gltf::image::Data]) -> Result<()> {
-        for image in images {
-            // Convert RGBA if necessary
-            let pixels = match image.format {
+    /// Upload every glTF image, honoring color space by usage. Returns the
+    /// remap for images used BOTH as color and data: those keep an sRGB entry
+    /// at their original index and get a linear duplicate appended; data-slot
+    /// bindings (normal / metallic-roughness) must go through the remap.
+    fn load_textures(
+        &mut self,
+        images: &[gltf::image::Data],
+        color_usage: &HashSet<usize>,
+        data_usage: &HashSet<usize>,
+    ) -> Result<HashMap<usize, u32>> {
+        let convert = |image: &gltf::image::Data| -> Vec<u8> {
+            match image.format {
                 gltf::image::Format::R8G8B8 => {
                     // Convert RGB to RGBA
                     let mut rgba =
@@ -235,24 +263,42 @@ impl Scene {
                     rgba
                 }
                 _ => image.pixels.clone(),
-            };
+            }
+        };
 
-            let texture = TextureData {
+        for (i, image) in images.iter().enumerate() {
+            self.components.textures.push(TextureData {
                 width: image.width,
                 height: image.height,
                 format: TextureFormat::R8G8B8A8,
-                pixels,
-            };
-            self.components.textures.push(texture);
+                // data-only images upload linear; dual-use stays sRGB here
+                // and gets a linear duplicate below
+                srgb: color_usage.contains(&i) || !data_usage.contains(&i),
+                pixels: convert(image),
+            });
         }
-        Ok(())
+
+        let mut linear_remap = HashMap::new();
+        for (i, image) in images.iter().enumerate() {
+            if data_usage.contains(&i) && color_usage.contains(&i) {
+                linear_remap.insert(i, self.components.textures.len() as u32);
+                self.components.textures.push(TextureData {
+                    width: image.width,
+                    height: image.height,
+                    format: TextureFormat::R8G8B8A8,
+                    srgb: false,
+                    pixels: convert(image),
+                });
+            }
+        }
+        Ok(linear_remap)
     }
 
     fn process_gltf_scene(
         &mut self,
         scene: &gltf::Scene,
         buffers: &[gltf::buffer::Data],
-        images: &[gltf::image::Data],
+        linear_remap: &HashMap<usize, u32>,
     ) -> Result<()> {
         // Process cameras first if any
         for node in scene.nodes() {
@@ -263,7 +309,7 @@ impl Scene {
 
         // Process meshes and materials
         for node in scene.nodes() {
-            self.process_node(&node, &Mat4::IDENTITY, buffers, images)?;
+            self.process_node(&node, &Mat4::IDENTITY, buffers, linear_remap)?;
         }
 
         Ok(())
@@ -274,17 +320,17 @@ impl Scene {
         node: &gltf::Node,
         parent_transform: &Mat4,
         buffers: &[gltf::buffer::Data],
-        images: &[gltf::image::Data],
+        linear_remap: &HashMap<usize, u32>,
     ) -> Result<()> {
         let local_transform = Mat4::from_cols_array_2d(&node.transform().matrix());
         let transform = *parent_transform * local_transform;
 
         if let Some(mesh) = node.mesh() {
-            self.process_mesh(&mesh, &transform, buffers, images)?;
+            self.process_mesh(&mesh, &transform, buffers, linear_remap)?;
         }
 
         for child in node.children() {
-            self.process_node(&child, &transform, buffers, images)?;
+            self.process_node(&child, &transform, buffers, linear_remap)?;
         }
 
         Ok(())
@@ -295,10 +341,10 @@ impl Scene {
         mesh: &gltf::Mesh,
         transform: &Mat4,
         buffers: &[gltf::buffer::Data],
-        images: &[gltf::image::Data],
+        linear_remap: &HashMap<usize, u32>,
     ) -> Result<()> {
         for primitive in mesh.primitives() {
-            let material = self.process_material(&primitive.material(), images)?;
+            let material = self.process_material(&primitive.material(), linear_remap)?;
             let material_index = self.components.materials.len() as u32;
             self.components.materials.push(material);
 
@@ -357,9 +403,11 @@ impl Scene {
     fn process_material(
         &self,
         material: &gltf::Material,
-        _images: &[gltf::image::Data],
+        linear_remap: &HashMap<usize, u32>,
     ) -> Result<Material> {
         let pbr = material.pbr_metallic_roughness();
+        // data slots read the linear duplicate when the image doubles as color
+        let linear = |idx: usize| linear_remap.get(&idx).copied().unwrap_or(idx as u32);
 
         let base_color_tex = pbr
             .base_color_texture()
@@ -368,12 +416,12 @@ impl Scene {
 
         let metallic_roughness_tex = pbr
             .metallic_roughness_texture()
-            .map(|tex| tex.texture().source().index() as u32)
+            .map(|tex| linear(tex.texture().source().index()))
             .unwrap_or(u32::MAX);
 
         let normal_tex = material
             .normal_texture()
-            .map(|tex| tex.texture().source().index() as u32)
+            .map(|tex| linear(tex.texture().source().index()))
             .unwrap_or(u32::MAX);
 
         let emission_tex = material

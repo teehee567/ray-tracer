@@ -90,4 +90,10 @@ void reconstruct_surface(uint tri_idx, float2 bary, float3 ro, float3 rd, float 
     }
 
     s = openpbr_from_legacy(mat, base_color, metallic, roughness, emission);
+
+    // Cutout mask (pbrt "texture alpha"): alpha is stored linear even in
+    // sRGB-format textures, so .a is the mask value as authored.
+    if (mat.alpha_tex != TEX_NONE)
+        s.geometry_opacity = textures[NonUniformResourceIndex(mat.alpha_tex)]
+                                 .SampleLevel(g.uv, 0).a;
 }
