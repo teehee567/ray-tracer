@@ -397,8 +397,8 @@ impl PathTracer {
         }
 
         info!(
-            "uploaded scene, sizes: bvh({}), mat({}), tri({}), lights({}), emissive_tris({}), cdf({}), total {}",
-            sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], total_size
+            "uploaded scene, sizes: bvh({}), mat({}), tri({}), lights({}), emissive_tris({}), cdf({}), env_cdf({}), total {}",
+            sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], total_size
         );
 
         Ok(())
@@ -533,8 +533,8 @@ impl PathTracer {
     }
 }
 
-fn buffer_sizes(scene: &Scene) -> [u64; 6] {
-    let (bvh, mat, tri, lights, emissive, cdf) = scene.get_buffer_sizes();
+fn buffer_sizes(scene: &Scene) -> [u64; 7] {
+    let (bvh, mat, tri, lights, emissive, cdf, env_cdf) = scene.get_buffer_sizes();
     [
         bvh as u64,
         mat as u64,
@@ -542,5 +542,6 @@ fn buffer_sizes(scene: &Scene) -> [u64; 6] {
         lights as u64,
         emissive as u64,
         cdf as u64,
+        env_cdf as u64,
     ]
 }

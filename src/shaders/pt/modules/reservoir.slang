@@ -6,7 +6,10 @@
 // needs no Jacobian — a stored sample re-evaluates at any pixel as
 //   contribution(y at x) = f(x, wi) * Le * cos(theta_light) / d^2   (tri)
 //   contribution(y at x) = f(x, wi) * Le / d^2                      (point)
-// Source pdfs: select_prob / area (tri), select_prob (point).
+//   contribution(y at x) = f(x, wi) * Le(wi)                        (env)
+// Source pdfs: select_prob / area (tri), select_prob (point),
+// select_prob * solid-angle pdf (env — the sample is a direction at
+// infinity, identical from every pixel, so reuse needs no Jacobian either).
 //
 // Deviation from the plan: the previous-camera pose lives in a small set-2
 // UBO instead of a CameraData tail — extending the shared camera UBO would
@@ -16,10 +19,13 @@ import bindings;
 import sampling;
 import rng;
 import lights;
+import env;
+import gbuffer; // oct_encode/decode for LIGHT_REF_ENV directions
 
 static const uint LIGHT_REF_NONE = 0;
 static const uint LIGHT_REF_POINT = 1;
 static const uint LIGHT_REF_TRI = 2;
+static const uint LIGHT_REF_ENV = 3; // bary holds the octahedral direction
 
 // Candidate counts / clamps (§ Phase 4)
 static const uint RESTIR_CANDIDATES = 32;
@@ -146,6 +152,12 @@ bool light_ref_contribution(LightSampleRef ref, float3 pos,
         contribution = emission * cos_l / d_sq;
         return true;
     }
+    if (kind == LIGHT_REF_ENV) {
+        wi = oct_decode(ref.bary);
+        dist = INF;
+        contribution = skybox.SampleLevel(wi, 0).rgb;
+        return any(contribution > 0.0);
+    }
     return false;
 }
 
@@ -186,12 +198,21 @@ bool restir_sample_candidate(float3 pos, inout uint rng_state,
 
     uint n_point = num_point_lights();
     uint n_mesh = num_mesh_lights();
-    uint n_total = n_point + n_mesh;
+    uint n_env = env_enabled() ? 1u : 0u;
+    uint n_total = n_point + n_mesh + n_env;
     if (n_total == 0)
         return false;
 
     uint pick = min(uint(rand(rng_state) * float(n_total)), n_total - 1);
-    if (pick < n_point) {
+    if (pick >= n_point + n_mesh) {
+        // environment: solid-angle measure (see header)
+        EnvSample es;
+        if (!env_sample(rng_state, es))
+            return false;
+        ref.packed = light_ref_pack(LIGHT_REF_ENV, 0);
+        ref.bary = oct_encode(es.dir);
+        pdf_area = es.pdf / float(n_total);
+    } else if (pick < n_point) {
         ref.packed = light_ref_pack(LIGHT_REF_POINT, pick);
         pdf_area = 1.0 / float(n_total); // discrete pick; delta position
     } else {

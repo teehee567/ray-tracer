@@ -130,7 +130,17 @@ void main(uint3 tid: SV_DispatchThreadID) {
             aov_albedo[pixel] = float4(1, 1, 1, 0);
             aov_normal[pixel] = float4(0, 0, 0, 0);
         }
-        store_radiance(slot, beta * skybox.SampleLevel(rd, 0).rgb);
+        // MIS against env NEE (sample_lights / bounce-0 ReSTIR candidates
+        // compete for the same environment radiance) — mirrors step 3's
+        // emitter-hit weighting. prev_pdf == 0 (camera/delta/volume
+        // sentinel) keeps full weight.
+        float mis_w = 1.0;
+        if (prev_pdf > 0.0) {
+            float e_pdf = env_light_pdf(rd);
+            if (e_pdf > 0.0)
+                mis_w = power_heuristic(prev_pdf, e_pdf);
+        }
+        store_radiance(slot, mis_w * beta * skybox.SampleLevel(rd, 0).rgb);
         path_rng[slot] = rng_state;
         return;
     }
@@ -198,12 +208,17 @@ void main(uint3 tid: SV_DispatchThreadID) {
             // contribution * r.w is the solid-angle estimate, so nee_pdf here
             // is the standard NEE solid-angle pdf of the selected sample.
             float mis_w = 1.0;
-            if (light_ref_kind(r.y) == LIGHT_REF_TRI) {
+            uint kind = light_ref_kind(r.y);
+            if (kind == LIGHT_REF_TRI) {
                 EmissiveTri et = emissive_tris[light_ref_index(r.y)];
                 float3 light_bary = float3(1.0 - r.y.bary.x - r.y.bary.y,
                                            r.y.bary.x, r.y.bary.y);
                 float nee_pdf = light_pdf_for_hit(et.tri_index, light_bary, dist_r, wi_r);
                 mis_w = power_heuristic(nee_pdf, bsdf_pdf);
+            } else if (kind == LIGHT_REF_ENV) {
+                // pairs with the miss-branch weight: the competing estimator
+                // is the bounce-1 BSDF ray escaping to the environment
+                mis_w = power_heuristic(env_light_pdf(wi_r), bsdf_pdf);
             }
             float3 c = beta * f * contribution * r.w * mis_w;
             if (any(c > 0.0)) {

@@ -36,7 +36,15 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         Hit hit = trace_closest(ro, rd);
 
         if (hit.tri == INVALID_INDEX) {
-            radiance += beta * skybox.SampleLevel(rd, 0).rgb;
+            // MIS against env NEE, mirroring the emitter-hit weighting below;
+            // prev_pdf == 0 (camera/delta ray) keeps full weight.
+            float mis_w = 1.0;
+            if (prev_pdf > 0.0) {
+                float e_pdf = env_light_pdf(rd);
+                if (e_pdf > 0.0)
+                    mis_w = power_heuristic(prev_pdf, e_pdf);
+            }
+            radiance += mis_w * beta * skybox.SampleLevel(rd, 0).rgb;
             break;
         }
 

@@ -44,7 +44,7 @@ pub(super) struct SceneBindings<'a> {
     pub framebuffer_images: &'a [Image],
     pub uniform_buffers: &'a [Buffer],
     pub ssbo: &'a Buffer,
-    pub scene_sizes: &'a [u64; 6],
+    pub scene_sizes: &'a [u64; 7],
     pub accumulator_view: vk::ImageView,
     pub textures: &'a [Image],
     pub texture_sampler: vk::Sampler,
@@ -61,14 +61,14 @@ pub(super) unsafe fn create_sets(
     let sets = allocate_descriptor_sets(device, pool, layout, bindings.framebuffer_images.len())?;
     info!("Allocated Descriptor sets len {}", sets.len());
 
-    // ssbo order matches bindings 1 2 3 8 9 10
-    let mut ssbo_infos = [vk::DescriptorBufferInfo::default(); 6];
+    // ssbo order matches bindings 1 2 3 8 9 10 11
+    let mut ssbo_infos = [vk::DescriptorBufferInfo::default(); 7];
     let mut offset = 0;
     for (info, &size) in ssbo_infos.iter_mut().zip(bindings.scene_sizes) {
         *info = buffer_info(bindings.ssbo.buffer, offset, size.max(4));
         offset += size;
     }
-    let [bvh, materials, triangles, lights, emissive, cdf] = ssbo_infos.map(|i| [i]);
+    let [bvh, materials, triangles, lights, emissive, cdf, env_cdf] = ssbo_infos.map(|i| [i]);
 
     let accumulator = [image_info(
         vk::Sampler::null(),
@@ -125,6 +125,7 @@ pub(super) unsafe fn create_sets(
             buffer_write(*set, 8, vk::DescriptorType::STORAGE_BUFFER, &lights),
             buffer_write(*set, 9, vk::DescriptorType::STORAGE_BUFFER, &emissive),
             buffer_write(*set, 10, vk::DescriptorType::STORAGE_BUFFER, &cdf),
+            buffer_write(*set, 11, vk::DescriptorType::STORAGE_BUFFER, &env_cdf),
         ];
 
         device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);

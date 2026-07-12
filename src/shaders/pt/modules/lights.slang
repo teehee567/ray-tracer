@@ -1,10 +1,12 @@
 // Next-event estimation: uniform bucket pick over point lights + the emissive
-// mesh set (power-CDF), plus the pdf needed to MIS-weight BSDF emitter hits.
+// mesh set (power-CDF) + the environment (luminance-CDF, env.slang), plus the
+// pdfs needed to MIS-weight BSDF emitter/environment hits.
 // Simplified port of the light half of imports/disney.comp.
 import layouts;
 import bindings;
 import rng;
 import sampling;
+import env;
 
 struct LightSample {
     float3 dir;      // surface -> light, normalized
@@ -75,11 +77,26 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
 
     uint n_point = num_point_lights();
     uint n_mesh = num_mesh_lights();
-    uint n_total = n_point + n_mesh;
+    uint n_env = env_enabled() ? 1u : 0u;
+    uint n_total = n_point + n_mesh + n_env;
     if (n_total == 0)
         return false;
 
     uint pick = min(uint(rand(rng_state) * float(n_total)), n_total - 1);
+
+    // Environment: last bucket. The sample lives at infinity, so dist is the
+    // INF sentinel and the shadow ray tests the whole open segment.
+    if (pick >= n_point + n_mesh) {
+        EnvSample es;
+        if (!env_sample(rng_state, es))
+            return false;
+        ls.dir = es.dir;
+        ls.dist = INF;
+        ls.radiance = es.radiance;
+        ls.pdf = es.pdf / float(n_total);
+        ls.is_delta = false;
+        return true;
+    }
 
     if (pick < n_point) {
         Light light = point_lights[pick];
@@ -140,7 +157,7 @@ float light_pdf_for_hit(uint tri_idx, float3 bary, float hit_dist, float3 ray_di
     uint n_mesh = num_mesh_lights();
     if (n_mesh == 0)
         return 0.0;
-    uint n_total = n_mesh + num_point_lights();
+    uint n_total = n_mesh + num_point_lights() + (env_enabled() ? 1u : 0u);
 
     float total_power = light_cdf[n_mesh - 1]; // un-normalized: last == total
     if (total_power <= 0.0)
@@ -166,4 +183,14 @@ float light_pdf_for_hit(uint tri_idx, float3 bary, float hit_dist, float3 ray_di
 
     float select_prob = (float(n_mesh) / float(n_total)) * ((area * lum) / total_power);
     return select_prob * (hit_dist * hit_dist) / (area * cos_theta);
+}
+
+// Selection-weighted solid-angle pdf sample_lights would have used for a ray
+// that escaped to the environment — MIS-weights env hits the same way
+// light_pdf_for_hit weights emitter hits. 0 => full weight (no env NEE).
+float env_light_pdf(float3 rd) {
+    if (!env_enabled())
+        return 0.0;
+    uint n_total = num_point_lights() + num_mesh_lights() + 1u;
+    return env_pdf(rd) / float(n_total);
 }

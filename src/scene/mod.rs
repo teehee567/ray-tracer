@@ -43,6 +43,10 @@ pub enum TextureFormat {
     R16G16B16A16F,
 }
 
+/// Per-face resolution of the environment-sampling luminance grid.
+/// Must match ENV_CDF_FACE_SIZE in src/shaders/pt/modules/env.slang.
+pub const ENV_CDF_FACE_SIZE: usize = 64;
+
 /// Convert a non-negative finite radiance value to IEEE binary16 bits.
 /// Values above the f16 maximum clamp to it; subnormals flush to zero.
 pub fn f32_to_f16_bits(value: f32) -> u16 {
@@ -65,6 +69,24 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
         half += 1; // round to nearest; a carry into the exponent is still correct
     }
     half
+}
+
+/// Inverse of [`f32_to_f16_bits`], for reading skybox texels back on the CPU.
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let man = (bits & 0x3ff) as f32;
+    match exp {
+        0 => sign * man * (-24f32).exp2(),
+        31 => {
+            if man == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + man / 1024.0) * ((exp - 15) as f32).exp2(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -137,13 +159,14 @@ impl Scene {
         println!("done!");
     }
 
-    pub fn get_buffer_sizes(&self) -> (usize, usize, usize, usize, usize, usize) {
+    pub fn get_buffer_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
         let mut bvh_buf = BufferBuilder::new();
         let mut mat_buf = BufferBuilder::new();
         let mut tri_buf = BufferBuilder::new();
         let mut light_buf = BufferBuilder::new();
         let mut emissive_tri_buf = BufferBuilder::new();
         let mut cdf_buf = BufferBuilder::new();
+        let mut env_cdf_buf = BufferBuilder::new();
 
         for node in &self.components.bvh {
             bvh_buf.append(*node);
@@ -169,6 +192,10 @@ impl Scene {
             cdf_buf.append(*cdf_val);
         }
         cdf_buf.align_to_16();
+        for cdf_val in &self.components.env_light_cdf {
+            env_cdf_buf.append(*cdf_val);
+        }
+        env_cdf_buf.align_to_16();
         (
             bvh_buf.get_offset(),
             mat_buf.get_offset(),
@@ -176,6 +203,7 @@ impl Scene {
             light_buf.get_offset(),
             emissive_tri_buf.get_offset(),
             cdf_buf.get_offset(),
+            env_cdf_buf.get_offset(),
         )
     }
 
@@ -209,6 +237,10 @@ impl Scene {
         }
         memory_buf.align_to_16();
         for cdf_val in &self.components.mesh_light_sampler.cdf {
+            memory_buf.append(*cdf_val);
+        }
+        memory_buf.align_to_16();
+        for cdf_val in &self.components.env_light_cdf {
             memory_buf.append(*cdf_val);
         }
         memory_buf.align_to_16();
@@ -284,12 +316,74 @@ impl Scene {
             total_power,
         };
 
+        self.build_env_sampler();
+
         println!("Lights built in :{:.4}s", start.elapsed().as_secs_f32());
         println!(
             "Found {} emissive triangles",
             self.components.mesh_light_sampler.tris.len()
         );
         println!("Total power: {}", total_power);
+    }
+
+    /// Luminance CDF over a fixed 6 x S x S box-downsampling of the skybox
+    /// cubemap, each coarse texel weighted by its solid angle. The GPU
+    /// importance-samples the environment from this (env.slang); the pdf
+    /// uses the same analytic per-texel solid angle, so only the *shape* of
+    /// this grid matters, never its absolute scale. All-zero (black or
+    /// malformed skybox) disables environment NEE on the GPU.
+    fn build_env_sampler(&mut self) {
+        const S: usize = ENV_CDF_FACE_SIZE;
+        let mut cdf = vec![0.0f32; 6 * S * S];
+
+        let sky = &self.components.skybox;
+        let w = sky.width as usize;
+        let h = sky.height as usize;
+        let valid = matches!(sky.format, TextureFormat::R16G16B16A16F)
+            && w > 0
+            && h > 0
+            && sky.pixels.len() >= 6 * w * h * 8;
+        if !valid {
+            println!("skybox is not 6-layer RGBA16F; environment sampling disabled");
+            self.components.env_light_cdf = cdf;
+            return;
+        }
+
+        let mut cumulative = 0.0f32;
+        for face in 0..6 {
+            for ty in 0..S {
+                for tx in 0..S {
+                    // average source luminance over the rect this coarse
+                    // texel covers (>= 1 source texel in each axis)
+                    let (x0, x1) = (tx * w / S, ((tx + 1) * w).div_ceil(S));
+                    let (y0, y1) = (ty * h / S, ((ty + 1) * h).div_ceil(S));
+                    let mut sum = 0.0f32;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let o = (face * w * h + y * w + x) * 8;
+                            let ch = |i: usize| {
+                                let bits =
+                                    u16::from_le_bytes([sky.pixels[o + 2 * i], sky.pixels[o + 2 * i + 1]]);
+                                let v = f16_bits_to_f32(bits);
+                                if v.is_finite() && v > 0.0 { v } else { 0.0 }
+                            };
+                            // Rec. 709, matching luminance() in sampling.slang
+                            sum += 0.212671 * ch(0) + 0.715160 * ch(1) + 0.072169 * ch(2);
+                        }
+                    }
+                    let avg = sum / ((x1 - x0) * (y1 - y0)) as f32;
+
+                    // texel-center solid angle: 4 / (S^2 (1 + s^2 + t^2)^(3/2))
+                    let s = ((tx as f32 + 0.5) / S as f32) * 2.0 - 1.0;
+                    let t = ((ty as f32 + 0.5) / S as f32) * 2.0 - 1.0;
+                    let k = 1.0 + s * s + t * t;
+                    cumulative += avg * 4.0 / ((S * S) as f32 * k * k.sqrt());
+                    cdf[(face * S + ty) * S + tx] = cumulative;
+                }
+            }
+        }
+        self.components.env_light_cdf = cdf;
+        println!("Environment power (lum-steradians): {cumulative}");
     }
 
     fn emission_texture_average(&self, material: &crate::Material) -> Vec3 {
@@ -369,7 +463,35 @@ fn srgb_to_linear(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::f32_to_f16_bits;
+    use super::{ENV_CDF_FACE_SIZE, Scene, f16_bits_to_f32, f32_to_f16_bits};
+
+    #[test]
+    fn f16_round_trip() {
+        for &v in &[0.0, 0.001, 0.5, 1.0, 42.0, 900.0, 20000.0, 65504.0] {
+            let back = f16_bits_to_f32(f32_to_f16_bits(v));
+            assert!((back - v).abs() <= v * 1e-3, "{v} -> {back}");
+        }
+    }
+
+    #[test]
+    fn env_sampler_uniform_sky_integrates_to_4pi() {
+        // Default skybox is 1x1 white (luminance 1) on all six faces, so the
+        // solid-angle-weighted total must be the full sphere: 4 pi.
+        let mut scene = Scene::default();
+        scene.build_env_sampler();
+
+        let cdf = &scene.components.env_light_cdf;
+        const S: usize = ENV_CDF_FACE_SIZE;
+        assert_eq!(cdf.len(), 6 * S * S);
+        assert!(cdf.windows(2).all(|w| w[1] >= w[0]), "CDF must be monotone");
+
+        let total = *cdf.last().unwrap();
+        let four_pi = 4.0 * std::f32::consts::PI;
+        assert!(
+            (total - four_pi).abs() < 0.01 * four_pi,
+            "total {total}, expected {four_pi}"
+        );
+    }
 
     #[test]
     fn f16_conversion() {

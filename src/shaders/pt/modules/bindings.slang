@@ -14,3 +14,6 @@ import layouts;
 [[vk::binding(8, 0)]] StructuredBuffer<Light> point_lights;
 [[vk::binding(9, 0)]] StructuredBuffer<EmissiveTri> emissive_tris;
 [[vk::binding(10, 0)]] StructuredBuffer<float> light_cdf;
+// Fixed 6 * ENV_CDF_FACE_SIZE^2 entries (env.slang) — the constant length
+// sidesteps the light_cdf GetDimensions padding trap.
+[[vk::binding(11, 0)]] StructuredBuffer<float> env_cdf;
