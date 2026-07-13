@@ -32,7 +32,7 @@ set SLANG_FLAGS=-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major
 "%SLANGC%" .\src\shaders\pt\kernels\mega.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_mega.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\raygen.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_raygen.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\intersect.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_intersect.spv" || exit /b 1
-"%SLANGC%" .\src\shaders\pt\kernels\shade.slang %SLANG_FLAGS% -DPT_LUTS -DPT_RESTIR -o "%OUTPUT_DIR%\pt_shade.spv" || exit /b 1
+"%SLANGC%" .\src\shaders\pt\kernels\shade.slang %SLANG_FLAGS% -DPT_LUTS -DPT_RESTIR -DPT_SSS_WALK -o "%OUTPUT_DIR%\pt_shade.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\shadow.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_shadow.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\accumulate.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_accumulate.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\lut_bake.slang %SLANG_FLAGS% -o "%OUTPUT_DIR%\pt_lut_bake.spv" || exit /b 1

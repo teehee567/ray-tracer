@@ -17,8 +17,13 @@
 // the selection CDF, then f and pdf are always evaluated with the FULL
 // mixture (one-sample MIS over lobes).
 //
-// v1 gaps (documented): SSS uses the §3.12 fallback (subsurface_weight lerps
-// the diffuse color toward subsurface_color) until the B4 random walk lands.
+// SSS (§3.12, B4): thin-walled surfaces get a diffuse EON transmission lobe
+// with subsurface_color (two-sided leaf). Thick surfaces enter the random
+// walk through the dielectric interface (EVENT_TRANSMIT_SSS) when the
+// integrator tracks media — compiled with -DPT_SSS_WALK, wavefront shade
+// only. Without the define (megakernel: no path_media state) thick SSS keeps
+// the documented v1 fallback: subsurface_weight lerps the diffuse color
+// toward subsurface_color.
 import layouts;
 import sampling;
 import rng;
@@ -193,7 +198,8 @@ static const uint LOBE_METAL = 1;
 static const uint LOBE_DIELEC = 2; // specular reflection + transmission
 static const uint LOBE_DIFF = 3;
 static const uint LOBE_FUZZ = 4;
-static const uint N_LOBES = 5;
+static const uint LOBE_SSS = 5;    // walk entry (thick) / EON transmission (thin-walled)
+static const uint N_LOBES = 6;
 
 struct BsdfCtx {
     float3 wo;            // local, wo.z > 0
@@ -209,7 +215,8 @@ struct BsdfCtx {
     float r_fuzz_albedo;  // R_fuzz(mu_o) — reused by the fuzz lobe itself
     float3 acoat;         // coat attenuation on everything below (§3.8)
     float aspec;          // 1 - E_dielec.R(wo): reaches the diffuse base
-    float3 rho_diff;      // diffuse color incl. SSS v1 fallback
+    float s_sss;          // active subsurface mix weight S (0 => v1 fallback)
+    float3 rho_diff;      // diffuse color (incl. SSS v1 fallback when s_sss == 0)
     float3 trans_tint;    // interface tint (transmission_color when depth==0)
     float w[N_LOBES];     // normalized lobe selection weights
     bool valid;
@@ -238,7 +245,19 @@ BsdfCtx make_ctx(OpenPBRSurface s, float3 wo_local, bool entering) {
     c.f_avg_dielec = entering ? fresnel_avg_dielectric(ior) : fresnel_avg_internal(ior);
 
     c.f0_metal = s.base_color; // base_weight already folded into base_color
-    c.rho_diff = lerp(s.base_color, s.subsurface_color, s.subsurface_weight);
+
+    // SSS mode (§3.12): thin-walled always gets the diffuse transmission
+    // lobe; thick surfaces enter the walk only when the integrator tracks
+    // media (PT_SSS_WALK) and the interface is hit from the front — backface
+    // hits without walk state (open seams) keep the v1 fallback.
+#ifdef PT_SSS_WALK
+    bool sss_lobe = s.subsurface_weight > 0.0 && (s.thin_walled || entering);
+#else
+    bool sss_lobe = s.subsurface_weight > 0.0 && s.thin_walled;
+#endif
+    c.s_sss = sss_lobe ? s.subsurface_weight : 0.0;
+    c.rho_diff = sss_lobe ? s.base_color
+                          : lerp(s.base_color, s.subsurface_color, s.subsurface_weight);
     c.trans_tint = s.transmission_depth == 0.0 ? s.transmission_color : float3(1, 1, 1);
 
     float m = s.base_metalness;
@@ -267,7 +286,13 @@ BsdfCtx make_ctx(OpenPBRSurface s, float3 wo_local, bool entering) {
     c.w[LOBE_DIELEC] = below_lum * (1.0 - m)
                      * (e_diel.x * luminance(s.specular_color)
                       + t * e_diel.y * luminance(c.trans_tint));
-    c.w[LOBE_DIFF] = below_lum * (1.0 - m) * (1.0 - t) * c.aspec * luminance(c.rho_diff);
+    c.w[LOBE_DIFF] = below_lum * (1.0 - m) * (1.0 - t) * c.aspec
+                   * (1.0 - c.s_sss) * luminance(c.rho_diff);
+    // aspec here is the mean-(1-F) importance estimate of the interface
+    // entry; the sampled lobe carries the exact per-sample (1-F(h)) instead
+    // (same reasoning as the header's f_dielec_T deviation).
+    c.w[LOBE_SSS] = below_lum * (1.0 - m) * (1.0 - t) * c.aspec * c.s_sss
+                  * (s.thin_walled ? luminance(saturate(s.subsurface_color)) : 1.0);
 
     float w_sum = 0.0;
     for (uint i = 0; i < N_LOBES; i++) {
@@ -345,7 +370,7 @@ float3 eval_lobes(BsdfCtx c, OpenPBRSurface s, float3 wi, out float pdf) {
         if (c.w[LOBE_DIFF] > 0.0) {
             float pdf_d;
             float3 f_d = eon_eval(c.rho_diff, s.base_diffuse_roughness, c.wo, wi, pdf_d);
-            f += c.afz * c.acoat * (1.0 - m) * (1.0 - t) * c.aspec * f_d;
+            f += c.afz * c.acoat * (1.0 - m) * (1.0 - t) * c.aspec * (1.0 - c.s_sss) * f_d;
             pdf += c.w[LOBE_DIFF] * pdf_d;
         }
 
@@ -378,14 +403,27 @@ float3 eval_lobes(BsdfCtx c, OpenPBRSurface s, float3 wi, out float pdf) {
                 pdf += c.w[LOBE_COAT] * pdf_c;
             }
         }
-    } else if (c.w[LOBE_DIELEC] > 0.0 && t > 0.0 && !s.thin_walled) {
-        // dielectric transmission (Walter); (1 - F) applied here
-        float pdf_t, mu_h;
-        float trans_core = ggx_transmit_eval(c.wo, wi, c.alpha_spec, c.eta, pdf_t, mu_h);
-        if (trans_core > 0.0) {
-            float3 fr = dielec_fresnel_eff(c, s, mu_h);
-            f += c.afz * c.acoat * (1.0 - m) * t * c.trans_tint * (1.0 - fr) * trans_core;
-            pdf += c.w[LOBE_DIELEC] * (1.0 - dielec_reflect_prob(luminance(fr), t)) * pdf_t;
+    } else {
+        if (c.w[LOBE_DIELEC] > 0.0 && t > 0.0 && !s.thin_walled) {
+            // dielectric transmission (Walter); (1 - F) applied here
+            float pdf_t, mu_h;
+            float trans_core = ggx_transmit_eval(c.wo, wi, c.alpha_spec, c.eta, pdf_t, mu_h);
+            if (trans_core > 0.0) {
+                float3 fr = dielec_fresnel_eff(c, s, mu_h);
+                f += c.afz * c.acoat * (1.0 - m) * t * c.trans_tint * (1.0 - fr) * trans_core;
+                pdf += c.w[LOBE_DIELEC] * (1.0 - dielec_reflect_prob(luminance(fr), t)) * pdf_t;
+            }
+        }
+        // thin-walled SSS (§3.12): diffuse EON transmission with
+        // subsurface_color, evaluated at the mirrored direction — the frame
+        // flip in the callers makes it two-sided
+        if (c.w[LOBE_SSS] > 0.0 && s.thin_walled) {
+            float pdf_s;
+            float3 wi_m = float3(wi.x, wi.y, -wi.z);
+            float3 f_s = eon_eval(saturate(s.subsurface_color), s.base_diffuse_roughness,
+                                  c.wo, wi_m, pdf_s);
+            f += c.afz * c.acoat * (1.0 - m) * (1.0 - t) * c.aspec * c.s_sss * f_s;
+            pdf += c.w[LOBE_SSS] * pdf_s;
         }
     }
 
@@ -486,6 +524,36 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
             return bs;
     } else if (lobe == LOBE_DIFF) {
         wi = sample_cosine_hemisphere(rand(rng_state), rand(rng_state));
+    } else if (lobe == LOBE_SSS) {
+        if (s.thin_walled) {
+            // diffuse transmission: cosine sample mirrored to the far side;
+            // continuous, so the full-mixture eval below scores it
+            float3 wi_up = sample_cosine_hemisphere(rand(rng_state), rand(rng_state));
+            wi = float3(wi_up.x, wi_up.y, -wi_up.z);
+        } else {
+            // §3.12 walk entry: refract through the dielectric interface and
+            // hand transport to the medium walk. Bypasses the mixture (the
+            // walk is not a BSDF the eval could score): beta gains
+            // (chain * S * (1-F(h)) * eta^2 * G2/G1) / w[LOBE_SSS] — the
+            // eta^2 cancels against the exit refraction's, so closed shells
+            // conserve energy.
+            float3 h = ggx_sample_vndf(wo, c.alpha_spec, float2(rand(rng_state), rand(rng_state)));
+            float3 fr = dielec_fresnel_eff(c, s, saturate(dot(wo, h)));
+            float3 wi_t = refract(-wo, h, c.eta);
+            if (all(wi_t == 0.0))
+                return bs; // TIR: only possible arriving from the denser side
+            float pdf_t, mu_h;
+            float core = ggx_transmit_eval(wo, wi_t, c.alpha_spec, c.eta, pdf_t, mu_h);
+            if (core <= 0.0 || pdf_t <= 0.0)
+                return bs;
+            bs.wi = geom_to_world(gf, wi_t);
+            bs.f = c.afz * c.acoat * (1.0 - s.base_metalness) * (1.0 - s.transmission_weight)
+                 * c.s_sss * (1.0 - fr) * core;
+            bs.pdf = c.w[LOBE_SSS] * pdf_t;
+            bs.event = EVENT_TRANSMIT_SSS;
+            bs.is_delta = true; // walk vertices do no NEE: no MIS partner
+            return bs;
+        }
     } else if (lobe == LOBE_COAT) {
         float3 h = ggx_sample_vndf(wo, c.alpha_coat, float2(rand(rng_state), rand(rng_state)));
         wi = reflect(-wo, h);

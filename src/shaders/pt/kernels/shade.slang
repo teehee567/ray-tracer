@@ -175,6 +175,42 @@ void main(uint3 tid: SV_DispatchThreadID) {
         aov_normal[pixel] = float4(ffnormal, 0);
     }
 
+    // --- 2.7 SSS walk boundary (§3.12): a path inside the subsurface medium
+    // sees only the dielectric interface — Fresnel exit vs TIR, bypassing the
+    // surface mixture, emitter terms and NEE (walk vertices do no NEE, so the
+    // continuation keeps the prev_pdf == 0 full-weight sentinel).
+    if (media_inside(media) && media_walk(media) > 0u) {
+        float3 wi_walk;
+        float w_walk;
+        bool exits = sss_boundary_sample(s, g, wo, rng_state, wi_walk, w_walk);
+        beta *= w_walk;
+        uint walk = media_walk(media);
+        bool dead = all(beta <= 0.0)
+                 || (!exits && walk >= SSS_MAX_WALK_DEPTH); // cap: kill (documented energy loss)
+        if (!dead && bounce > 2u) {
+            // same RR policy as surface continuations; bounds TIR ping-pong
+            float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
+            if (rand(rng_state) > p)
+                dead = true;
+            else
+                beta /= p;
+        }
+        if (dead) {
+            path_rng[slot] = rng_state;
+            return;
+        }
+        media = exits ? media_pack(0u, false, hero, 0u)
+                      : media_pack(media_mat(media), true, hero, walk + 1u);
+        // ffnormal faces the interior here; exit crosses to the outside
+        path_origin[slot] = float4(g.p + (exits ? -1.0 : 1.0) * ffnormal * EPS, 0);
+        path_dir[slot] = float4(wi_walk, 0);
+        path_throughput[slot] = float4(beta, 0.0);
+        path_media[slot] = media;
+        path_rng[slot] = rng_state;
+        queue_push_parity(nxt_parity, slot);
+        return;
+    }
+
     // --- 3. emitter hit, MIS-weighted against NEE -----------------------------
     float3 emitted = emitted_radiance(s, g, wo);
     if (any(emitted > 0.0)) {

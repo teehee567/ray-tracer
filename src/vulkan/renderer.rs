@@ -299,6 +299,31 @@ impl VulkanRenderer {
             .read_slot(&self.ctx.device, frame_index)?;
         self.stage_timer.read_slot(&self.ctx.device, frame_index)?;
 
+        // Headless profiling: PT_STAGE_LOG=1 dumps the wavefront stage
+        // breakdown every 100 frames.
+        if self.frame % 100 == 50 && std::env::var_os("PT_STAGE_LOG").is_some() {
+            if let Some(b) = self.stage_timer.last_breakdown() {
+                println!(
+                    "[stage] total {:6.1}ms | raygen {:5.1} intersect {:6.1} restir {:5.1} \
+                     shade {:6.1} shadow {:6.1} accum {:4.1} other {:4.1} | fps {:.1}",
+                    b.total_ms,
+                    b.raygen_ms,
+                    b.intersect_ms,
+                    b.restir_ms,
+                    b.shade_ms,
+                    b.shadow_ms,
+                    b.accumulate_ms,
+                    b.other_ms,
+                    self.compute_timer.fps(),
+                );
+                for (i, [isect, shade, shadow]) in b.per_bounce.iter().enumerate() {
+                    println!(
+                        "[stage]   bounce {i}: intersect {isect:6.2} shade {shade:6.2} shadow {shadow:6.2}"
+                    );
+                }
+            }
+        }
+
         self.ctx
             .device
             .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;

@@ -28,7 +28,11 @@ static const uint LIGHT_REF_TRI = 2;
 static const uint LIGHT_REF_ENV = 3; // bary holds the octahedral direction
 
 // Candidate counts / clamps (§ Phase 4)
-static const uint RESTIR_CANDIDATES = 32;
+// 8 initial candidates: with temporal reuse (M-clamp below) and the spatial
+// pass, RIS candidate count beyond ~8 buys almost no variance reduction but
+// costs a 21k-entry CDF binary search each — at 32 the candidate loop alone
+// was ~35% of the bistro frame (see PT_STAGE_LOG breakdown).
+static const uint RESTIR_CANDIDATES = 8;
 static const float RESTIR_M_CLAMP = 20.0 * 32.0;
 static const uint RESTIR_SPATIAL_TAPS = 5;
 static const float RESTIR_SPATIAL_RADIUS = 30.0;
