@@ -44,6 +44,8 @@ pub enum PushRender {
     SetRenderMode(RenderMode),
     /// ReSTIR DI on the wavefront path (off = plain NEE ground truth).
     SetRestirDi(bool),
+    /// Unbiased ReSTIR reuse (Alg. 6 / GRIS 1/Z) vs the biased 1/M merge.
+    SetRestirUnbiased(bool),
     /// Bounce cap of the path-trace loop (clamped to 1..=MAX_BOUNCES).
     SetMaxBounces(u32),
     /// Hardware ray query (VK_KHR_ray_query) instead of the software BVH.
@@ -107,6 +109,8 @@ pub struct GuiData {
 
     pub render_mode: RenderMode,
     pub restir_di: bool,
+    /// Unbiased ReSTIR reuse (Alg. 6 / GRIS); off = biased 1/M merge.
+    pub restir_unbiased: bool,
     /// Path-trace bounce cap (slider, 1..=MAX_BOUNCES).
     pub max_bounces: u32,
     /// Device supports VK_KHR_ray_query (checkbox hidden otherwise).
@@ -132,6 +136,7 @@ impl GuiData {
         Self {
             perf_history: PerfHistory::new(PERF_HISTORY_LEN),
             restir_di: true,
+            restir_unbiased: true,
             max_bounces: 8,
             hw_ray_query: true,
             denoise_on_save: true,

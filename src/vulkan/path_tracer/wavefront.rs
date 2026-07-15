@@ -51,6 +51,7 @@ const HEADER_RESET_SIZE: u64 = 8;
 /// Push-constant flags (queues.slang PT_FLAG_*).
 const FLAG_RESTIR_DI: u32 = 1;
 const FLAG_HISTORY_VALID: u32 = 2;
+const FLAG_RESTIR_UNBIASED: u32 = 4;
 
 const RAYGEN_SPV: &[u8] = include_bytes!("../../shaders/out/pt_raygen.spv");
 const INTERSECT_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect.spv");
@@ -672,6 +673,7 @@ impl Wavefront {
         extent: UVec2,
         frame_index: usize,
         restir_enabled: bool,
+        restir_unbiased: bool,
         history_valid: bool,
         max_bounces: u32,
         use_hw_rq: bool,
@@ -730,7 +732,8 @@ impl Wavefront {
         );
 
         let flags = if restir_enabled { FLAG_RESTIR_DI } else { 0 }
-            | if restir_enabled && history_valid { FLAG_HISTORY_VALID } else { 0 };
+            | if restir_enabled && history_valid { FLAG_HISTORY_VALID } else { 0 }
+            | if restir_enabled && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 };
 
         if !self.luts_baked {
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.lut_bake);

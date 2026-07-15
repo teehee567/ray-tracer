@@ -4,6 +4,12 @@
 // center pixel (area-measure target, no Jacobian) and merges. Writes r_prev,
 // which shade0 consumes this frame and next frame's temporal pass treats as
 // history.
+//
+// PT_FLAG_RESTIR_UNBIASED replaces the 1/M normalization with the Alg. 6 /
+// GRIS 1/Z denominator: a second pass retests each merged reservoir's support
+// of the finally chosen sample (using its current-frame gbuf_pos/gbuf_geom
+// surface) and counts only those that could have produced it, removing the
+// biased merge's edge darkening. Flag off = the original biased 1/M merge.
 import layouts;
 import bindings;
 import rng;
@@ -32,6 +38,17 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint rng_state = seed_rng(slot, cam.frame ^ 0x53504154u);
     float4 cur_geom = float4(oct_encode(ps.n), ps.t, ps.rough);
 
+    bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
+    float center_m = r.m; // this pixel's own confidence, before tap merges
+
+    // Taps that contributed their M to r.m (i.e. reservoir_merge did not
+    // early-out): recorded so the bias-correction pass can retest each one's
+    // support of the finally chosen sample. Only their current-frame
+    // gbuf_pos/gbuf_geom surface is needed, so store the pixel + M.
+    int2 tap_px[RESTIR_SPATIAL_TAPS];
+    float tap_m[RESTIR_SPATIAL_TAPS];
+    uint tap_count = 0;
+
     for (uint tap = 0; tap < RESTIR_SPATIAL_TAPS; tap++) {
         float2 offset = (float2(rand(rng_state), rand(rng_state)) * 2.0 - 1.0)
                       * RESTIR_SPATIAL_RADIUS;
@@ -56,8 +73,32 @@ void main(uint3 tid: SV_DispatchThreadID) {
             p_hat_here = restir_p_hat(ps.n, ps.wo, ps.albedo, ps.rough, ps.metal,
                                       wi, contribution);
         reservoir_merge(r, nb, p_hat_here, rng_state);
+
+        // p_hat_here > 0 is exactly when reservoir_merge folded nb.m into r.m.
+        if (unbiased && p_hat_here > 0.0) {
+            tap_px[tap_count] = np;
+            tap_m[tap_count] = nb.m;
+            tap_count++;
+        }
     }
 
-    reservoir_finalize(r);
+    if (unbiased) {
+        // Z = summed confidence of the reservoirs whose surface could have
+        // produced r.y. The center always can (r.p_hat_y > 0 for a valid
+        // winner); each tap is retested against the chosen sample using its
+        // current-frame position + normal from the G-buffer.
+        float z = center_m;
+        for (uint i = 0; i < tap_count; i++) {
+            uint2 p = uint2(tap_px[i]);
+            float3 t_pos = gbuf_pos[p].xyz;
+            float3 t_n = oct_decode(gbuf_geom_read(frame_parity, p).xy);
+            if (light_ref_support(r.y, t_pos, t_n))
+                z += tap_m[i];
+        }
+        reservoir_finalize_z(r, z);
+    } else {
+        reservoir_finalize(r);
+    }
+
     r_prev[slot] = r;
 }

@@ -60,6 +60,8 @@ pub struct VulkanRenderer {
     render_mode: RenderMode,
     /// ReSTIR DI on the wavefront path; off = plain NEE ground truth.
     restir_di: bool,
+    /// Unbiased ReSTIR reuse (Alg. 6 / GRIS 1/Z); off = biased 1/M merge.
+    restir_unbiased: bool,
     /// Bounce cap of the wavefront host loop (and mega's, via the camera UBO).
     max_bounces: u32,
     /// Trace with VK_KHR_ray_query instead of the software BVH (wavefront
@@ -130,6 +132,7 @@ impl VulkanRenderer {
             gui_sender: None,
             render_mode: RenderMode::default(),
             restir_di: true,
+            restir_unbiased: true,
             max_bounces: 8,
             // default to hardware traversal wherever it exists
             hw_ray_query: true,
@@ -352,6 +355,7 @@ impl VulkanRenderer {
             self.compute_timer.query_pool(),
             mode,
             restir,
+            self.restir_unbiased,
             history_valid,
             self.max_bounces,
             self.hw_ray_query,
@@ -405,6 +409,14 @@ impl VulkanRenderer {
                     // restart accumulation: the two estimators may not match
                     // exactly (documented ReSTIR bias stance)
                     self.reset_accumulator();
+                }
+                PushRender::SetRestirUnbiased(enabled) => {
+                    if *enabled != self.restir_unbiased {
+                        self.restir_unbiased = *enabled;
+                        // biased 1/M vs unbiased 1/Z converge to different
+                        // images — don't blend the two estimators
+                        self.reset_accumulator();
+                    }
                 }
                 PushRender::SetMaxBounces(bounces) => {
                     let clamped = (*bounces).clamp(1, super::path_tracer::MAX_BOUNCES);

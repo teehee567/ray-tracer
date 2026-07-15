@@ -107,8 +107,18 @@ void reservoir_merge(inout Reservoir r, Reservoir other, float p_hat_here,
     }
 }
 
+// Finalize with an explicit MIS denominator. Biased reuse (Alg. 4) passes r.m,
+// the total candidate count. Unbiased reuse (Bitterli 2020 Alg. 6 /
+// generalized balance heuristic) passes Z, the summed confidence of only the
+// reservoirs whose own domain could have produced r.y — reservoirs that could
+// never have generated the chosen sample no longer dilute the normalization,
+// which is exactly what removes the biased estimator's edge darkening.
+void reservoir_finalize_z(inout Reservoir r, float denom) {
+    r.w = (r.p_hat_y > 0.0 && denom > 0.0) ? r.w_sum / (denom * r.p_hat_y) : 0.0;
+}
+
 void reservoir_finalize(inout Reservoir r) {
-    r.w = (r.p_hat_y > 0.0 && r.m > 0.0) ? r.w_sum / (r.m * r.p_hat_y) : 0.0;
+    reservoir_finalize_z(r, r.m);
 }
 
 // Unshadowed contribution basis of a stored light sample at shading point
@@ -164,6 +174,19 @@ bool light_ref_contribution(LightSampleRef ref, float3 pos,
         return any(contribution > 0.0);
     }
     return false;
+}
+
+// Binary support of a stored sample at a surface (pos, shading normal n):
+// true iff restir_p_hat would be > 0 there, i.e. the light sits above the
+// horizon (dot(n, wi) > 0) with nonzero unshadowed contribution. This is the
+// per-reservoir predicate [p_hat_i(y) > 0] of the Alg. 6 / GRIS denominator Z
+// (position + normal are all it needs — no full surface reconstruction).
+bool light_ref_support(LightSampleRef ref, float3 pos, float3 n) {
+    float3 wi, contribution;
+    float dist;
+    if (!light_ref_contribution(ref, pos, wi, dist, contribution))
+        return false;
+    return dot(n, wi) > 0.0 && any(contribution > 0.0);
 }
 
 // Simplified target BSDF (§3.13): diffuse + a cheap single-GGX proxy — the

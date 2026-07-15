@@ -1,15 +1,18 @@
 // ReSTIR DI temporal pass (BIGPLAN Phase 4, milestones M-E/M-F). Runs on the
 // full pixel grid between intersect0 and shade0:
 //   1. writes the current G-buffer from the primary hit,
-//   2. RIS over M=32 candidates from the exact NEE selection distribution,
+//   2. RIS over RESTIR_CANDIDATES candidates from the exact NEE selection
+//      distribution,
 //   3. one shadow ray on the selected candidate (kill if occluded),
 //   4. reprojects into the previous frame, similarity-tests against the prev
 //      G-buffer, M-clamps and merges the history reservoir,
 //   -> writes r_tmp (the spatial pass consumes it and writes r_prev).
 //
-// Bias stance (documented): naive merge — mild edge darkening bounded by the
-// similarity tests and candidate visibility; PT_FLAG_RESTIR_DI off gives
-// ground-truth NEE. Unbiased upgrade path: Bitterli 2020 Alg. 6 / GRIS.
+// Reuse normalization: PT_FLAG_RESTIR_UNBIASED selects the Alg. 6 / GRIS 1/Z
+// denominator (canonical + history, each counted only when its own surface
+// could have produced the chosen sample); off = the biased 1/M merge, whose
+// residual edge darkening is bounded by the similarity gate + candidate
+// visibility. PT_FLAG_RESTIR_DI off gives ground-truth NEE for A/B validation.
 import layouts;
 import bindings;
 import rng;
@@ -45,6 +48,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     // decorrelated from the path stream ("RSTR" salt)
     uint rng_state = seed_rng(slot, cam.frame ^ 0x52535452u);
 
+    bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
+
     // --- initial candidates (RIS) -------------------------------------------
     Reservoir r = reservoir_empty();
     for (uint i = 0; i < RESTIR_CANDIDATES; i++) {
@@ -77,6 +82,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     // --- temporal reuse ---------------------------------------------------------
+    float canonical_m = r.m; // this frame's own candidate confidence
+    bool history_merged = false;
+    float history_m = 0.0;
+    float3 history_n = float3(0, 0, 1); // previous surface normal (Alg. 6 Z test)
     if ((pt_push.flags & PT_FLAG_HISTORY_VALID) != 0u) {
         float2 prev_px;
         if (reproject_pixel(ps.pos, restir_cam.prev_origin.xyz, restir_cam.prev_rotation, prev_px)) {
@@ -99,10 +108,29 @@ void main(uint3 tid: SV_DispatchThreadID) {
                     p_hat_here = restir_p_hat(ps.n, ps.wo, ps.albedo, ps.rough, ps.metal,
                                               wi, contribution);
                 reservoir_merge(r, prev_r, p_hat_here, rng_state);
+
+                // p_hat_here > 0 is exactly when the history folded its M into r.m.
+                if (p_hat_here > 0.0) {
+                    history_merged = true;
+                    history_m = prev_r.m; // clamped value, as merged
+                    history_n = oct_decode(prev_geom.xy);
+                }
             }
         }
     }
 
-    reservoir_finalize(r);
+    if (unbiased) {
+        // Alg. 6 / GRIS denominator. The canonical reservoir always supports
+        // r.y (r.p_hat_y > 0 for a valid winner). The history supports it only
+        // if the *previous* surface saw the chosen light — tested with the
+        // previous normal (exact, from the prev G-buffer) at the current point
+        // (a proxy the 10%-depth similarity gate keeps negligibly close).
+        float z = canonical_m;
+        if (history_merged && light_ref_support(r.y, ps.pos, history_n))
+            z += history_m;
+        reservoir_finalize_z(r, z);
+    } else {
+        reservoir_finalize(r);
+    }
     r_tmp[slot] = r;
 }

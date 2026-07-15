@@ -227,6 +227,15 @@ impl GuiPanels {
                 let _ = self.send(PushRender::SetRestirDi(gui_data.restir_di));
             }
 
+            if gui_data.restir_di {
+                let previous_unbiased = gui_data.restir_unbiased;
+                ui.checkbox(&mut gui_data.restir_unbiased, "Unbiased reuse")
+                    .on_hover_text("Alg. 6 / GRIS 1/Z bias correction (off = biased 1/M merge, faster but darkens edges)");
+                if gui_data.restir_unbiased != previous_unbiased {
+                    let _ = self.send(PushRender::SetRestirUnbiased(gui_data.restir_unbiased));
+                }
+            }
+
             if gui_data.hw_rq_supported {
                 let previous_hw = gui_data.hw_ray_query;
                 ui.checkbox(&mut gui_data.hw_ray_query, "HW ray query")

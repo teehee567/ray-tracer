@@ -836,7 +836,7 @@ Frame graph: `raygen → intersect₀ → restir_temporal → restir_spatial →
 
 **Reprojection** (pinhole approx): world pos from `gbuf_pos` → rotate into prev camera frame → scale to `l.z = −focus_distance` → invert the affine viewport mapping of `generate_ray` (with y-flip). Out-of-bounds/similarity-fail ⇒ temporal M = 0.
 
-**Bias stance:** start **biased** (naive merge — mild edge darkening, bounded by similarity tests + candidate visibility); document the unbiased upgrade path (Bitterli 2020 Alg. 6 / GRIS weights) in code. Keep the `RESTIR_DI` flag so ground truth uses plain NEE.
+**Bias stance:** started **biased** (naive merge — mild edge darkening, bounded by similarity tests + candidate visibility). **Unbiased reuse shipped 2026-07-15** (Bitterli 2020 Alg. 6 / GRIS 1/Z): `PT_FLAG_RESTIR_UNBIASED` swaps the finalize normalization `1/M`→`1/Z`, where Z sums only the confidences of reservoirs whose own surface could have produced the chosen sample (`light_ref_support`). Spatial retests each merged tap against the current-frame G-buffer; temporal retests the history against the previous normal. Flag off = the original biased 1/M merge; `RESTIR_DI` flag off still gives plain-NEE ground truth for A/B.
 
 **Invalidation / accumulation policy change:** `frame == 0` ⇒ shader ignores `R_prev`; scene/material edits + resize ⇒ host zero-fills reservoirs + G-buffer. Camera motion keeps reservoir history while still resetting the accumulator — **product-visible reset-policy change**.
 
