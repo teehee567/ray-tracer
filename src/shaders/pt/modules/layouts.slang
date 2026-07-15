@@ -61,9 +61,22 @@ struct Light {                  // 48 B
 
 struct EmissiveTri {            // 16 B
     uint tri_index;
-    uint mesh_index;
+    uint leaf_node;             // light-tree leaf holding this tri (pmf walk root)
     float area;
     float power;
+};
+
+struct LightTreeNode {          // 64 B, mirrors scene/light_tree.rs; SAOH light BVH
+    float3 aabb_min;            // (Conty & Kulla / pbrt-v4 BVHLightSampler)
+    float power;
+    float3 aabb_max;
+    uint parent;                // INVALID_INDEX at the root
+    float3 axis;                // orientation cone; theta_e == pi/2 (two-sided
+    float cos_theta_o;          // diffuse emitters), so it is not stored
+    uint left;                  // INVALID_INDEX => leaf
+    uint right;                 // leaf: emissive-tri index; else right child
+    uint _pad0;
+    uint _pad1;
 };
 
 struct CameraData {             // matches CameraBufferObject (no arrays => std140 == std430)

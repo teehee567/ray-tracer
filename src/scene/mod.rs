@@ -19,6 +19,7 @@ use anyhow::Result;
 
 use bufferbuilder::BufferBuilder;
 pub mod bufferbuilder;
+pub mod light_tree;
 // alternative scene loaders, kept around but not all wired up
 pub mod fbx;
 #[allow(dead_code)]
@@ -164,7 +165,7 @@ impl Scene {
         println!("done!");
     }
 
-    pub fn get_buffer_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+    pub fn get_buffer_sizes(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
         let mut bvh_buf = BufferBuilder::new();
         let mut mat_buf = BufferBuilder::new();
         let mut tri_buf = BufferBuilder::new();
@@ -172,6 +173,7 @@ impl Scene {
         let mut emissive_tri_buf = BufferBuilder::new();
         let mut cdf_buf = BufferBuilder::new();
         let mut env_cdf_buf = BufferBuilder::new();
+        let mut light_tree_buf = BufferBuilder::new();
 
         for node in &self.components.bvh {
             bvh_buf.append(*node);
@@ -201,6 +203,10 @@ impl Scene {
             env_cdf_buf.append(*cdf_val);
         }
         env_cdf_buf.align_to_16();
+        for node in &self.components.mesh_light_sampler.light_tree {
+            light_tree_buf.append(*node);
+        }
+        light_tree_buf.align_to_16();
         (
             bvh_buf.get_offset(),
             mat_buf.get_offset(),
@@ -209,6 +215,7 @@ impl Scene {
             emissive_tri_buf.get_offset(),
             cdf_buf.get_offset(),
             env_cdf_buf.get_offset(),
+            light_tree_buf.get_offset(),
         )
     }
 
@@ -247,6 +254,10 @@ impl Scene {
         memory_buf.align_to_16();
         for cdf_val in &self.components.env_light_cdf {
             memory_buf.append(*cdf_val);
+        }
+        memory_buf.align_to_16();
+        for node in &self.components.mesh_light_sampler.light_tree {
+            memory_buf.append(*node);
         }
         memory_buf.align_to_16();
         unsafe {
@@ -296,7 +307,7 @@ impl Scene {
                     if power > 0.0 {
                         emissive_tris.push(EmissiveTri {
                             tri_index: Au32(tri_idx as u32),
-                            mesh_index: triangle.material_index, // Using material index as mesh index
+                            leaf_node: Au32(u32::MAX), // set after the tree build
                             area: Af32(area),
                             power: Af32(power),
                         });
@@ -315,9 +326,18 @@ impl Scene {
             cdf.push(cumulative);
         }
 
+        // SAOH light BVH; NEE picks triangles by stochastic descent instead
+        // of the CDF (which survives only as the bucket's power total)
+        let (tree, leaf_of) =
+            light_tree::build_light_tree(&emissive_tris, &self.components.triangles);
+        for (i, et) in emissive_tris.iter_mut().enumerate() {
+            et.leaf_node = Au32(leaf_of[i]);
+        }
+
         self.components.mesh_light_sampler = MeshLightSampler {
             tris: emissive_tris,
             cdf,
+            light_tree: tree,
             total_power,
         };
 
@@ -325,8 +345,9 @@ impl Scene {
 
         println!("Lights built in :{:.4}s", start.elapsed().as_secs_f32());
         println!(
-            "Found {} emissive triangles",
-            self.components.mesh_light_sampler.tris.len()
+            "Found {} emissive triangles ({} light-tree nodes)",
+            self.components.mesh_light_sampler.tris.len(),
+            self.components.mesh_light_sampler.light_tree.len()
         );
         println!("Total power: {}", total_power);
     }

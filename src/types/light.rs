@@ -9,16 +9,40 @@ pub const MESH_LIGHT: u32 = 1;
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct EmissiveTri {
     pub tri_index: Au32,
-    pub mesh_index: Au32,
+    /// Light-tree leaf holding this triangle (scene/light_tree.rs); the GPU
+    /// pmf walk starts here. Repurposed from the never-read mesh_index slot.
+    pub leaf_node: Au32,
     pub area: Af32,
     pub power: Af32,
+}
+
+/// One light-BVH node; must match LightTreeNode in layouts.slang (64 B).
+/// Interior nodes: left/right are child node indices. Leaves: left is
+/// u32::MAX and right is the emissive-tri index. parent is u32::MAX at the
+/// root. theta_e is pi/2 everywhere (two-sided diffuse) and is not stored.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LightTreeNode {
+    pub aabb_min: [f32; 3],
+    pub power: f32,
+    pub aabb_max: [f32; 3],
+    pub parent: u32,
+    pub axis: [f32; 3],
+    pub cos_theta_o: f32,
+    pub left: u32,
+    pub right: u32,
+    pub _pad: [u32; 2],
 }
 
 #[repr(C)]
 #[derive(Clone, Debug, Default)]
 pub struct MeshLightSampler {
     pub tris: Vec<EmissiveTri>,
+    /// Un-normalized power CDF. The GPU no longer samples from it (the light
+    /// tree replaced that) but still reads the last entry as the bucket's
+    /// total power for the top-level light split.
     pub cdf: Vec<f32>,
+    pub light_tree: Vec<LightTreeNode>,
     pub total_power: f32,
 }
 

@@ -17,3 +17,5 @@ import layouts;
 // Fixed 6 * ENV_CDF_FACE_SIZE^2 entries (env.slang) — the constant length
 // sidesteps the light_cdf GetDimensions padding trap.
 [[vk::binding(11, 0)]] StructuredBuffer<float> env_cdf;
+// SAOH light BVH over the emissive set (light_tree.slang); root at 0.
+[[vk::binding(12, 0)]] StructuredBuffer<LightTreeNode> light_tree;

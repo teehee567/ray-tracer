@@ -19,6 +19,7 @@ import bindings;
 import sampling;
 import rng;
 import lights;
+import light_tree;
 import env;
 import gbuffer; // oct_encode/decode for LIGHT_REF_ENV directions
 
@@ -186,9 +187,11 @@ float restir_p_hat(float3 n, float3 wo, float3 albedo, float roughness, float me
     return luminance((f_d + f_s) * cos_i * contribution);
 }
 
-// One RIS candidate from the exact NEE selection distribution (uniform
-// bucket over points + emissive set, power-CDF within it), in area measure.
-// Returns false when there is nothing to sample.
+// One RIS candidate from the exact NEE selection distribution
+// (power-proportional bucket over points / light tree / environment,
+// mirroring sample_lights), in area measure. Returns false when there is
+// nothing to sample. The tree pmf is position-dependent, which is fine for
+// reuse: the selection pdf only enters at candidate-generation time.
 bool restir_sample_candidate(float3 pos, inout uint rng_state,
                              out LightSampleRef ref, out float pdf_area,
                              out float3 wi, out float dist, out float3 contribution) {
@@ -200,34 +203,34 @@ bool restir_sample_candidate(float3 pos, inout uint rng_state,
     dist = 0.0;
     contribution = float3(0, 0, 0);
 
-    uint n_point = num_point_lights();
-    uint n_mesh = num_mesh_lights();
-    uint n_env = env_enabled() ? 1u : 0u;
-    uint n_total = n_point + n_mesh + n_env;
-    if (n_total == 0)
+    float3 probs = light_bucket_probs();
+    if (probs.x + probs.y + probs.z <= 0.0)
         return false;
 
-    uint pick = min(uint(rand(rng_state) * float(n_total)), n_total - 1);
-    if (pick >= n_point + n_mesh) {
+    float pick = rand(rng_state);
+    if (pick < probs.x) {
+        uint n_point = num_point_lights();
+        uint i = min(uint(rand(rng_state) * float(n_point)), n_point - 1);
+        ref.packed = light_ref_pack(LIGHT_REF_POINT, i);
+        pdf_area = probs.x / float(n_point); // discrete pick; delta position
+    } else if (pick >= probs.x + probs.y) {
         // environment: solid-angle measure (see header)
         EnvSample es;
         if (!env_sample(rng_state, es))
             return false;
         ref.packed = light_ref_pack(LIGHT_REF_ENV, 0);
         ref.bary = oct_encode(es.dir);
-        pdf_area = es.pdf / float(n_total);
-    } else if (pick < n_point) {
-        ref.packed = light_ref_pack(LIGHT_REF_POINT, pick);
-        pdf_area = 1.0 / float(n_total); // discrete pick; delta position
+        pdf_area = es.pdf * probs.z;
     } else {
-        float tri_prob;
-        uint idx = sample_cdf(rand(rng_state), tri_prob);
+        uint idx;
+        float pmf;
+        if (!light_tree_sample(pos, rng_state, idx, pmf) || pmf <= 0.0)
+            return false;
         EmissiveTri et = emissive_tris[idx];
         float3 w = sample_triangle_bary(rand(rng_state), rand(rng_state));
         ref.packed = light_ref_pack(LIGHT_REF_TRI, idx);
         ref.bary = float2(w.y, w.z);
-        float select_prob = (float(n_mesh) / float(n_total)) * tri_prob;
-        pdf_area = select_prob / max(et.area, 1e-8);
+        pdf_area = probs.y * pmf / max(et.area, 1e-8);
     }
 
     return light_ref_contribution(ref, pos, wi, dist, contribution) && pdf_area > 0.0;

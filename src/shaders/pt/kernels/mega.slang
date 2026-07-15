@@ -60,9 +60,8 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         if (any(emitted > 0.0)) {
             float mis_w = 1.0;
             if (prev_pdf > 0.0) {
-                float3 hit_bary = float3(1.0 - hit.bary.x - hit.bary.y,
-                                         hit.bary.x, hit.bary.y);
-                float l_pdf = light_pdf_for_hit(hit.tri, hit_bary, hit.t, rd);
+                // ro is the previous vertex (EPS-offset), where NEE competed
+                float l_pdf = light_pdf_for_hit(hit.tri, hit.t, rd, ro);
                 if (l_pdf > 0.0)
                     mis_w = power_heuristic(prev_pdf, l_pdf);
             }

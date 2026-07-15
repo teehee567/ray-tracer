@@ -1,12 +1,14 @@
-// Next-event estimation: uniform bucket pick over point lights + the emissive
-// mesh set (power-CDF) + the environment (luminance-CDF, env.slang), plus the
-// pdfs needed to MIS-weight BSDF emitter/environment hits.
-// Simplified port of the light half of imports/disney.comp.
+// Next-event estimation: power-proportional top-level pick over point lights
+// + the emissive mesh set (SAOH light tree, light_tree.slang) + the
+// environment (luminance-CDF, env.slang), plus the pdfs needed to MIS-weight
+// BSDF emitter/environment hits. The tree pmf depends on the shading point,
+// so the emitter-hit pdf takes the previous ray origin (from_pos).
 import layouts;
 import bindings;
 import rng;
 import sampling;
 import env;
+import light_tree;
 
 struct LightSample {
     float3 dir;      // surface -> light, normalized
@@ -39,31 +41,48 @@ float3 triangle_emission(Triangle tri, float3 bary) {
     return emission;
 }
 
-// Pick an emissive triangle by power. The CDF is stored un-normalized
-// (cdf[last] == total power), so we search against r * total.
-//
-// The entry count MUST come from emissive_tris (16-B stride, never padded),
-// not light_cdf.GetDimensions(): the host's descriptor range is 16-B aligned,
-// so a float CDF whose length isn't a multiple of 4 reports extra elements
-// and cdf[n - 1] reads undefined padding (total == 0 => pdf inf => no NEE).
-uint sample_cdf(float r, out float tri_prob) {
-    uint n = num_mesh_lights();
-    float total = light_cdf[n - 1];
-    float target = r * total;
+// Non-empty buckets never drop below this share, so a dominant sun can't
+// starve interior mesh lights (or vice versa).
+static const float LIGHT_BUCKET_FLOOR = 0.1;
 
-    uint lo = 0;
-    uint hi = n - 1;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1;
-        if (light_cdf[mid] < target)
-            lo = mid + 1;
-        else
-            hi = mid;
+// Top-level selection probabilities (point lights : mesh tree : environment),
+// proportional to total bucket power. Every pdf in this module and the ReSTIR
+// candidate generator must use these same values.
+//
+// The light_cdf total MUST be read at index num_mesh_lights() - 1: the
+// descriptor range is 16-B aligned, so GetDimensions over-reports the float
+// CDF and the last padded element is undefined (see the old sample_cdf bug).
+float3 light_bucket_probs() {
+    uint n_point = num_point_lights();
+    uint n_mesh = num_mesh_lights();
+
+    float3 w = float3(0.0, 0.0, 0.0);
+    for (uint i = 0; i < n_point; i++)
+        w.x += 4.0 * PI * luminance(point_lights[i].emission.rgb);
+    if (n_mesh > 0)
+        w.y = PI * light_cdf[n_mesh - 1]; // lum·area total -> one-sided flux
+    if (env_enabled()) {
+        // lum·steradians scaled by the scene's squared bounding radius (from
+        // the scene BVH root) so it is commensurate with mesh flux — pbrt's
+        // infinite-light power convention
+        uint nb, sb;
+        bvh_nodes.GetDimensions(nb, sb);
+        float r2 = 1.0;
+        if (nb > 0) {
+            float3 he = 0.5 * (bvh_nodes[0].bmax - bvh_nodes[0].bmin);
+            r2 = max(dot(he, he), 1e-4);
+        }
+        w.z = PI * env_cdf[ENV_CDF_ENTRIES - 1] * r2;
     }
 
-    float prev = lo > 0 ? light_cdf[lo - 1] : 0.0;
-    tri_prob = (light_cdf[lo] - prev) / total;
-    return lo;
+    float total = w.x + w.y + w.z;
+    if (total <= 0.0)
+        return float3(0.0, 0.0, 0.0);
+    float3 p = w / total;
+    p.x = w.x > 0.0 ? max(p.x, LIGHT_BUCKET_FLOOR) : 0.0;
+    p.y = w.y > 0.0 ? max(p.y, LIGHT_BUCKET_FLOOR) : 0.0;
+    p.z = w.z > 0.0 ? max(p.z, LIGHT_BUCKET_FLOOR) : 0.0;
+    return p / (p.x + p.y + p.z);
 }
 
 // Sample one light for NEE. Returns false when there is nothing to sample
@@ -75,31 +94,16 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
     ls.pdf = 0.0;
     ls.is_delta = false;
 
-    uint n_point = num_point_lights();
-    uint n_mesh = num_mesh_lights();
-    uint n_env = env_enabled() ? 1u : 0u;
-    uint n_total = n_point + n_mesh + n_env;
-    if (n_total == 0)
+    float3 probs = light_bucket_probs();
+    if (probs.x + probs.y + probs.z <= 0.0)
         return false;
 
-    uint pick = min(uint(rand(rng_state) * float(n_total)), n_total - 1);
+    float pick = rand(rng_state);
 
-    // Environment: last bucket. The sample lives at infinity, so dist is the
-    // INF sentinel and the shadow ray tests the whole open segment.
-    if (pick >= n_point + n_mesh) {
-        EnvSample es;
-        if (!env_sample(rng_state, es))
-            return false;
-        ls.dir = es.dir;
-        ls.dist = INF;
-        ls.radiance = es.radiance;
-        ls.pdf = es.pdf / float(n_total);
-        ls.is_delta = false;
-        return true;
-    }
-
-    if (pick < n_point) {
-        Light light = point_lights[pick];
+    if (pick < probs.x) {
+        uint n_point = num_point_lights();
+        uint i = min(uint(rand(rng_state) * float(n_point)), n_point - 1);
+        Light light = point_lights[i];
         float3 to_light = light.position.xyz - pos;
         float dist_sq = dot(to_light, to_light);
         if (dist_sq <= 0.0)
@@ -109,16 +113,32 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
         ls.dir = to_light / ls.dist;
         ls.radiance = light.emission.xyz;
         ls.is_delta = true;
-        // Delta light: fold the 1/r² falloff and the 1/n_total selection
-        // probability into the pdf, so contribution = Le / pdf.
-        ls.pdf = dist_sq / float(n_total);
+        // Delta light: fold the 1/r² falloff and the selection probability
+        // into the pdf, so contribution = Le / pdf.
+        ls.pdf = dist_sq * probs.x / float(n_point);
         return true;
     }
 
-    // Mesh light: triangle by power CDF, then a uniform point on it.
-    float tri_prob;
-    uint idx = sample_cdf(rand(rng_state), tri_prob);
-    EmissiveTri et = emissive_tris[idx];
+    if (pick >= probs.x + probs.y) {
+        // Environment: the sample lives at infinity, so dist is the INF
+        // sentinel and the shadow ray tests the whole open segment.
+        EnvSample es;
+        if (!env_sample(rng_state, es))
+            return false;
+        ls.dir = es.dir;
+        ls.dist = INF;
+        ls.radiance = es.radiance;
+        ls.pdf = es.pdf * probs.z;
+        ls.is_delta = false;
+        return ls.pdf > 0.0;
+    }
+
+    // Mesh light: triangle by tree descent, then a uniform point on it.
+    uint e_idx;
+    float pmf;
+    if (!light_tree_sample(pos, rng_state, e_idx, pmf) || pmf <= 0.0)
+        return false;
+    EmissiveTri et = emissive_tris[e_idx];
     Triangle tri = triangles[et.tri_index];
 
     float3 w = sample_triangle_bary(rand(rng_state), rand(rng_state));
@@ -143,46 +163,40 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
         return false;
     ls.is_delta = false;
 
-    // P(this triangle) = P(mesh bucket) * P(triangle | mesh).
-    float select_prob = (float(n_mesh) / float(n_total)) * tri_prob;
+    // P(this triangle) = P(mesh bucket) * P(triangle | tree, pos).
+    float select_prob = probs.y * pmf;
     ls.pdf = select_prob * (ls.dist * ls.dist) / (et.area * max(cos_theta, 1e-4));
     return true;
 }
 
 // Solid-angle pdf that sample_lights would have used to reach the emissive
 // triangle a BSDF ray just hit — used to MIS-weight emitter hits. Returns 0
-// for surfaces NEE can't sample (so they get full weight). power_i =
-// area_i * luminance(emission), matching the CPU CDF build; the area cancels.
-float light_pdf_for_hit(uint tri_idx, float3 bary, float hit_dist, float3 ray_dir) {
-    uint n_mesh = num_mesh_lights();
-    if (n_mesh == 0)
+// for surfaces NEE can't sample (so they get full weight). The tree pick
+// probability depends on the vertex NEE ran from, so callers pass the origin
+// of the ray that hit the emitter (from_pos).
+float light_pdf_for_hit(uint tri_idx, float hit_dist, float3 ray_dir, float3 from_pos) {
+    if (num_mesh_lights() == 0)
         return 0.0;
-    uint n_total = n_mesh + num_point_lights() + (env_enabled() ? 1u : 0u);
-
-    float total_power = light_cdf[n_mesh - 1]; // un-normalized: last == total
-    if (total_power <= 0.0)
+    float3 probs = light_bucket_probs();
+    if (probs.y <= 0.0)
         return 0.0;
 
+    uint e_idx = emissive_index_for_tri(tri_idx);
+    if (e_idx == INVALID_INDEX)
+        return 0.0;
+    float pmf = light_tree_pmf(e_idx, from_pos);
+    if (pmf <= 0.0)
+        return 0.0;
+
+    EmissiveTri et = emissive_tris[e_idx];
     Triangle tri = triangles[tri_idx];
-
-    float lum = luminance(triangle_emission(tri, bary));
-    if (lum <= 0.0)
-        return 0.0;
-
-    float3 e1 = tri.vertices[1].xyz - tri.vertices[0].xyz;
-    float3 e2 = tri.vertices[2].xyz - tri.vertices[0].xyz;
-    float3 ln = cross(e1, e2);
-    float area = 0.5 * length(ln);
-    if (area <= 0.0)
-        return 0.0;
-    ln /= 2.0 * area;
-
+    float3 ln = normalize(cross(tri.vertices[1].xyz - tri.vertices[0].xyz,
+                                tri.vertices[2].xyz - tri.vertices[0].xyz));
     float cos_theta = abs(dot(ln, ray_dir));
     if (cos_theta <= 0.0)
         return 0.0;
 
-    float select_prob = (float(n_mesh) / float(n_total)) * ((area * lum) / total_power);
-    return select_prob * (hit_dist * hit_dist) / (area * cos_theta);
+    return probs.y * pmf * (hit_dist * hit_dist) / (et.area * max(cos_theta, 1e-4));
 }
 
 // Selection-weighted solid-angle pdf sample_lights would have used for a ray
@@ -191,6 +205,8 @@ float light_pdf_for_hit(uint tri_idx, float3 bary, float hit_dist, float3 ray_di
 float env_light_pdf(float3 rd) {
     if (!env_enabled())
         return 0.0;
-    uint n_total = num_point_lights() + num_mesh_lights() + 1u;
-    return env_pdf(rd) / float(n_total);
+    float3 probs = light_bucket_probs();
+    if (probs.z <= 0.0)
+        return 0.0;
+    return env_pdf(rd) * probs.z;
 }
