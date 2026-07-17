@@ -23,6 +23,15 @@ pub struct CameraBufferObject {
     /// Path-trace bounce cap; written by the renderer each frame (scalar after
     /// a mat4 — std140 and std430 layouts stay identical).
     pub max_bounces: Au32,
+    /// Sampler selector (0 PCG / 1 Sobol–Burley / 2 + blue-noise); written by
+    /// the renderer each frame, like max_bounces.
+    pub sampler_mode: Au32,
+    /// Firefly clamp bases (0 = off): direct is flat, indirect scales with
+    /// sqrt(frame + 1) so the bias vanishes as accumulation proceeds.
+    pub clamp_direct: Af32,
+    pub clamp_indirect: Af32,
+    /// Path-space regularization strength (0 = off).
+    pub regularization: Af32,
 }
 
 /// viewport size from resolution
@@ -47,6 +56,10 @@ impl Default for CameraBufferObject {
             time: Au32::default(),
             rotation: AMat4::default(),
             max_bounces: Au32(8),
+            sampler_mode: Au32(0),
+            clamp_direct: Af32(0.),
+            clamp_indirect: Af32(0.),
+            regularization: Af32(0.),
         };
         let resolution = UVec2::new(1920, 1080);
         let rotation = Vec3::new(0., 210., 0.);
@@ -171,6 +184,7 @@ impl<'de> Deserialize<'de> for CameraBufferObject {
                     location: AVec3(location),
                     rotation: AMat4(rotation),
                     max_bounces: Au32(8),
+                    ..Default::default()
                 })
             }
         }

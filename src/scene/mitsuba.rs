@@ -294,6 +294,7 @@ fn camera_from_sensor(sensor: Option<&XmlNode>, defaults: &Defaults) -> CameraBu
         location: AVec3(location),
         rotation: AMat4(rotation),
         max_bounces: Au32(8),
+        ..Default::default()
     }
 }
 

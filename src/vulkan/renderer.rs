@@ -9,9 +9,9 @@ use log::info;
 use winit::window::Window;
 
 use crate::fps_counter::FPSCounter;
-use crate::gui::{self, PushGui, PushRender, RenderMode};
+use crate::gui::{self, PushGui, PushRender, RenderMode, SamplerMode};
 use crate::scene::Scene;
-use crate::types::{AUVec2, AVec2, Au32, viewport_uv};
+use crate::types::{AUVec2, AVec2, Af32, Au32, viewport_uv};
 use crate::vulkan::heatmap_renderer::HeatmapRenderer;
 use crate::vulkan::utils::denoise_save::{DenoiseInputs, save_frame_denoised};
 use crate::vulkan::utils::save_frame::SaveImage;
@@ -67,6 +67,9 @@ pub struct VulkanRenderer {
     /// Trace with VK_KHR_ray_query instead of the software BVH (wavefront
     /// only; requires device support — falls back silently otherwise).
     hw_ray_query: bool,
+    /// Path-sampling sequence (PCG / Sobol–Burley / + blue noise), handed to
+    /// the shaders through the camera UBO.
+    sampler_mode: SamplerMode,
     /// Last camera pose handed to the GPU — the ReSTIR reprojection source.
     prev_camera: Option<(Vec3, Mat4)>,
     heatmap_band: (u32, u32),
@@ -136,6 +139,7 @@ impl VulkanRenderer {
             max_bounces: 8,
             // default to hardware traversal wherever it exists
             hw_ray_query: true,
+            sampler_mode: SamplerMode::default(),
             prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
@@ -434,6 +438,14 @@ impl VulkanRenderer {
                         self.reset_accumulator();
                     }
                 }
+                PushRender::SetSamplerMode(mode) => {
+                    if *mode != self.sampler_mode {
+                        self.sampler_mode = *mode;
+                        // the sequences converge to the same image but must
+                        // not be blended mid-accumulation
+                        self.reset_accumulator();
+                    }
+                }
                 PushRender::SaveFrame { path, denoise } => {
                     save_request = Some((path.clone(), *denoise));
                 }
@@ -605,6 +617,11 @@ impl VulkanRenderer {
         ubo.view_port_uv = AVec2(viewport_uv(render_extent));
         ubo.time = Au32(self.frame as u32);
         ubo.max_bounces = Au32(self.max_bounces);
+        ubo.sampler_mode = Au32(self.sampler_mode.as_u32());
+        // stage-2 knobs (firefly clamps + regularization): reserved, off
+        ubo.clamp_direct = Af32(0.0);
+        ubo.clamp_indirect = Af32(0.0);
+        ubo.regularization = Af32(0.0);
 
         // ReSTIR reprojection source: last frame's pose (current on frame 0)
         let current = (ubo.location.0, ubo.rotation.0);

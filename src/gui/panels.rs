@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::app::render_controller::RenderCommand;
 use crate::app::shader_reload::ReloadRequest;
 use crate::gui::components::perf_graph::draw_perf_graph;
-use crate::gui::gui_data::{PushRender, RenderMode};
+use crate::gui::gui_data::{PushRender, RenderMode, SamplerMode};
 use anyhow::Result;
 
 use super::GuiData;
@@ -254,6 +254,18 @@ impl GuiPanels {
             .text("Max bounces");
             if ui.add(slider).changed() {
                 let _ = self.send(PushRender::SetMaxBounces(gui_data.max_bounces));
+            }
+
+            let previous_sampler = gui_data.sampler_mode;
+            egui::ComboBox::from_label("Sampler")
+                .selected_text(gui_data.sampler_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in SamplerMode::ALL {
+                        ui.selectable_value(&mut gui_data.sampler_mode, mode, mode.label());
+                    }
+                });
+            if gui_data.sampler_mode != previous_sampler {
+                let _ = self.send(PushRender::SetSamplerMode(gui_data.sampler_mode));
             }
         }
 

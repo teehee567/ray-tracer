@@ -353,6 +353,7 @@ fn framing_camera(bounds: Bounds) -> CameraBufferObject {
         resolution: AUVec2(resolution),
         time: Au32(0),
         max_bounces: Au32(8),
+        ..Default::default()
     }
 }
 

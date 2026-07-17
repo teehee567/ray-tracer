@@ -76,7 +76,10 @@ struct EnvSample {
     float pdf;       // solid-angle, before light-selection probability
 };
 
-bool env_sample(inout uint rng_state, out EnvSample es) {
+// Pure form: u_sel picks the coarse texel from the CDF, uv jitters inside it.
+// Callers supply the randoms (rescaled low-discrepancy picks in lights.slang,
+// plain PCG draws via the inout-uint wrapper below).
+bool env_sample(float u_sel, float2 uv, out EnvSample es) {
     es.dir = float3(0, 0, 1);
     es.radiance = float3(0, 0, 0);
     es.pdf = 0.0;
@@ -85,7 +88,7 @@ bool env_sample(inout uint rng_state, out EnvSample es) {
     if (total <= 0.0)
         return false;
 
-    float target = rand(rng_state) * total;
+    float target = u_sel * total;
     uint lo = 0;
     uint hi = ENV_CDF_ENTRIES - 1;
     while (lo < hi) {
@@ -103,8 +106,8 @@ bool env_sample(inout uint rng_state, out EnvSample es) {
     const uint S = ENV_CDF_FACE_SIZE;
     uint face = lo / (S * S);
     uint rem = lo - face * S * S;
-    float u = (float(rem % S) + rand(rng_state)) / float(S);
-    float v = (float(rem / S) + rand(rng_state)) / float(S);
+    float u = (float(rem % S) + uv.x) / float(S);
+    float v = (float(rem / S) + uv.y) / float(S);
     float s = 2.0 * u - 1.0;
     float t = 2.0 * v - 1.0;
 
@@ -113,6 +116,14 @@ bool env_sample(inout uint rng_state, out EnvSample es) {
     es.pdf = p_texel * float(S * S) * k * sqrt(k) * 0.25;
     es.radiance = skybox.SampleLevel(es.dir, 0).rgb;
     return es.pdf > 0.0;
+}
+
+// Legacy PCG signature (ReSTIR candidate generation): draws the three
+// randoms in the original order, so existing streams are unchanged.
+bool env_sample(inout uint rng_state, out EnvSample es) {
+    float u_sel = rand(rng_state);
+    float2 uv = float2(rand(rng_state), rand(rng_state));
+    return env_sample(u_sel, uv, es);
 }
 
 // Solid-angle pdf env_sample would have used for an arbitrary direction —

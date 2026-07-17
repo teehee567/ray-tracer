@@ -89,4 +89,8 @@ struct CameraData {             // matches CameraBufferObject (no arrays => std1
     float4 origin;
     float4x4 rotation;          // glam is column-major — slangc needs -matrix-layout-column-major
     uint max_bounces;           // runtime bounce cap (mega's loop bound)
+    uint sampler_mode;          // SAMPLER_PCG / SAMPLER_SOBOL / SAMPLER_SOBOL_BN
+    float clamp_direct;         // direct firefly clamp base, 0 = off
+    float clamp_indirect;       // indirect firefly clamp base (frame-scaled), 0 = off
+    float regularization;       // path-space regularization strength, 0 = off
 };

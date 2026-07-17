@@ -1,6 +1,7 @@
 // Thin-lens camera ray generation — port of imports/generate_ray.comp.
 import bindings;
 import rng;
+import sampler;
 import sampling;
 
 struct Ray {
@@ -8,7 +9,7 @@ struct Ray {
     float3 direction;
 };
 
-Ray generate_ray(uint2 pixel, inout uint rng_state) {
+Ray generate_ray(uint2 pixel, inout PathSampler sp) {
     // Scale the virtual camera so the UV plane coincides with the focus plane.
     float2 focus_plane_uv = cam.uv * (cam.focus_distance / cam.focal_len);
 
@@ -19,10 +20,11 @@ Ray generate_ray(uint2 pixel, inout uint rng_state) {
     float3 viewport_origin = float3(-focus_plane_uv.x / 2, focus_plane_uv.y / 2, -cam.focus_distance)
                            + float3(pixel_delta / 2, 0);
 
-    float2 jitter = float2(rand(rng_state), rand(rng_state)) - 0.5; // AA
+    float2 jitter = sample_camera_2d(sp, DIM_CAMERA_AA) - 0.5; // AA
     float3 pixel_coords = viewport_origin + float3(pixel_delta * (float2(pixel) + jitter), 0);
 
-    float3 aperture_offset = float3(sample_disc(rand(rng_state), rand(rng_state)), 0) * cam.aperture_radius;
+    float2 lens = sample_camera_2d(sp, DIM_CAMERA_LENS);
+    float3 aperture_offset = float3(sample_disc(lens.x, lens.y), 0) * cam.aperture_radius;
 
     float3x3 rot = (float3x3)cam.rotation;
     Ray ray;

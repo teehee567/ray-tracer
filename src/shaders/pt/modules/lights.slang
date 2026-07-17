@@ -6,6 +6,7 @@
 import layouts;
 import bindings;
 import rng;
+import sampler;
 import sampling;
 import env;
 import light_tree;
@@ -87,7 +88,13 @@ float3 light_bucket_probs() {
 
 // Sample one light for NEE. Returns false when there is nothing to sample
 // (no lights, back side of an emitter, degenerate geometry).
-bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
+//
+// Low-discrepancy modes rescale the stratified bucket pick into the
+// sub-selection (point index / env CDF / tree descent seed) so the whole
+// discrete choice costs one dimension; PCG mode draws fresh randoms exactly
+// like the pre-sampler renderer (bit-exact stream). No ternaries around the
+// draws: both sides of ?: may be evaluated, which would double-draw.
+bool sample_lights(float3 pos, inout PathSampler sp, out LightSample ls) {
     ls.dir = float3(0, 0, 1);
     ls.dist = 0.0;
     ls.radiance = float3(0, 0, 0);
@@ -98,11 +105,17 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
     if (probs.x + probs.y + probs.z <= 0.0)
         return false;
 
-    float pick = rand(rng_state);
+    bool ld = sp.mode != SAMPLER_PCG;
+    float pick = sample_1d(sp, SLOT_NEE_SELECT);
 
     if (pick < probs.x) {
         uint n_point = num_point_lights();
-        uint i = min(uint(rand(rng_state) * float(n_point)), n_point - 1);
+        float u_sel;
+        if (ld)
+            u_sel = min(pick / probs.x, ONE_MINUS_EPS);
+        else
+            u_sel = rand(sp.pcg);
+        uint i = min(uint(u_sel * float(n_point)), n_point - 1);
         Light light = point_lights[i];
         float3 to_light = light.position.xyz - pos;
         float dist_sq = dot(to_light, to_light);
@@ -122,8 +135,17 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
     if (pick >= probs.x + probs.y) {
         // Environment: the sample lives at infinity, so dist is the INF
         // sentinel and the shadow ray tests the whole open segment.
+        float u_sel;
+        float2 uv;
+        if (ld) {
+            u_sel = min((pick - probs.x - probs.y) / probs.z, ONE_MINUS_EPS);
+            uv = sample_2d(sp, SLOT_NEE_POS);
+        } else {
+            u_sel = rand(sp.pcg);
+            uv = float2(rand(sp.pcg), rand(sp.pcg));
+        }
         EnvSample es;
-        if (!env_sample(rng_state, es))
+        if (!env_sample(u_sel, uv, es))
             return false;
         ls.dir = es.dir;
         ls.dist = INF;
@@ -134,14 +156,22 @@ bool sample_lights(float3 pos, inout uint rng_state, out LightSample ls) {
     }
 
     // Mesh light: triangle by tree descent, then a uniform point on it.
+    float u_tree = 0.0;
+    if (ld)
+        u_tree = min((pick - probs.x) / probs.y, ONE_MINUS_EPS);
     uint e_idx;
     float pmf;
-    if (!light_tree_sample(pos, rng_state, e_idx, pmf) || pmf <= 0.0)
+    if (!light_tree_sample(pos, u_tree, sp, e_idx, pmf) || pmf <= 0.0)
         return false;
     EmissiveTri et = emissive_tris[e_idx];
     Triangle tri = triangles[et.tri_index];
 
-    float3 w = sample_triangle_bary(rand(rng_state), rand(rng_state));
+    float2 uv_bary;
+    if (ld)
+        uv_bary = sample_2d(sp, SLOT_NEE_POS);
+    else
+        uv_bary = float2(rand(sp.pcg), rand(sp.pcg));
+    float3 w = sample_triangle_bary(uv_bary.x, uv_bary.y);
     float3 light_pos = tri.vertices[0].xyz * w.x
                      + tri.vertices[1].xyz * w.y
                      + tri.vertices[2].xyz * w.z;

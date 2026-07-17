@@ -15,6 +15,7 @@
 import layouts;
 import bindings;
 import rng;
+import sampler;
 import sampling;
 import lights;
 import queues;
@@ -37,7 +38,7 @@ void store_radiance(uint slot, float3 add) {
 // Interior transport (§3.11). Returns true when the segment ended on a
 // volume event (continuation already pushed / path finished this bounce).
 bool medium_step(uint slot, uint nxt_parity, float3 ro, float3 rd,
-                 inout float3 beta, inout uint media, float t_hit, inout uint rng_state) {
+                 inout float3 beta, inout uint media, float t_hit, inout PathSampler sp) {
     Material interior = materials[media_mat(media)];
     OpenPBRSurface s = openpbr_from_legacy(interior, interior.base_color.rgb,
                                            interior.metallic, interior.roughness,
@@ -51,9 +52,13 @@ bool medium_step(uint slot, uint nxt_parity, float3 ro, float3 rd,
     // channel strategy: locked hero channel if dispersion is active,
     // uniform pick otherwise (single-sample chromatic MIS weights below)
     uint hero = media_hero(media);
-    uint channel = hero > 0u ? hero - 1u : min(uint(rand(rng_state) * 3.0), 2u);
+    uint channel;
+    if (hero > 0u)
+        channel = hero - 1u;
+    else
+        channel = min(uint(sample_1d(sp, SLOT_MEDIUM_CHANNEL) * 3.0), 2u);
 
-    float t_free = medium_sample_distance(mp.mu_t, channel, rand(rng_state));
+    float t_free = medium_sample_distance(mp.mu_t, channel, sample_1d(sp, SLOT_MEDIUM_DIST));
     if (t_free >= t_hit)
         return false; // reached the surface; caller applies the surface weight
 
@@ -62,14 +67,15 @@ bool medium_step(uint slot, uint nxt_parity, float3 ro, float3 rd,
 
     if (walk > 0u) {
         if (walk >= SSS_MAX_WALK_DEPTH) {
-            path_rng[slot] = rng_state;
+            path_rng[slot] = sp.pcg;
             return true; // walk cap: kill (documented energy loss)
         }
         media = media_pack(media_mat(media), true, hero, walk + 1u);
     }
 
     float pdf_hg;
-    float3 new_dir = hg_sample_dir(rd, mp.g, rand(rng_state), rand(rng_state), pdf_hg);
+    float2 ph = sample_2d(sp, SLOT_MEDIUM_PHASE);
+    float3 new_dir = hg_sample_dir(rd, mp.g, ph.x, ph.y, pdf_hg);
 
     path_origin[slot] = float4(ro + t_free * rd, 0);
     path_dir[slot] = float4(new_dir, 0);
@@ -77,7 +83,7 @@ bool medium_step(uint slot, uint nxt_parity, float3 ro, float3 rd,
     // the next emitter hit takes full weight: prev_pdf sentinel 0
     path_throughput[slot] = float4(beta, 0.0);
     path_media[slot] = media;
-    path_rng[slot] = rng_state;
+    path_rng[slot] = sp.pcg;
     queue_push_parity(nxt_parity, slot);
     return true;
 }
@@ -97,7 +103,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float4 tp = path_throughput[slot];
     float3 beta = tp.xyz;
     float prev_pdf = tp.w;
-    uint rng_state = path_rng[slot];
+    uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
+    PathSampler sp = make_path_sampler(pixel, cam.frame, bounce, path_rng[slot],
+                                       cam.sampler_mode);
     uint media = path_media[slot];
 
     float4 hit_raw = path_hit[slot];
@@ -108,7 +116,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
 
     // --- 0. interior medium --------------------------------------------------
     if (media_inside(media)) {
-        if (medium_step(slot, nxt_parity, ro, rd, beta, media, missed ? INF : t_hit, rng_state))
+        if (medium_step(slot, nxt_parity, ro, rd, beta, media, missed ? INF : t_hit, sp))
             return; // volume event consumed the bounce
         if (!missed) {
             Material interior = materials[media_mat(media)];
@@ -126,7 +134,6 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (missed) {
         if (bounce == 0u) {
             // denoiser AOVs for environment pixels: albedo 1, no normal
-            uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
             aov_albedo[pixel] = float4(1, 1, 1, 0);
             aov_normal[pixel] = float4(0, 0, 0, 0);
         }
@@ -141,7 +148,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 mis_w = power_heuristic(prev_pdf, e_pdf);
         }
         store_radiance(slot, mis_w * beta * skybox.SampleLevel(rd, 0).rgb);
-        path_rng[slot] = rng_state;
+        path_rng[slot] = sp.pcg;
         return;
     }
 
@@ -156,7 +163,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint hero = media_hero(media);
     if (s.transmission_dispersion_scale > 0.0 && s.transmission_weight > 0.0) {
         if (hero == 0u) {
-            hero = 1u + min(uint(rand(rng_state) * 3.0), 2u);
+            hero = 1u + min(uint(sample_1d(sp, SLOT_HERO) * 3.0), 2u);
             beta *= hero_mask(hero) * 3.0;
             media = media_pack(media_mat(media), media_inside(media), hero, media_walk(media));
         }
@@ -170,7 +177,6 @@ void main(uint3 tid: SV_DispatchThreadID) {
     // --- 2.5 denoiser AOVs at b == 0 (M-D) — every primary hit lands here,
     // hit or ReSTIR, so OIDN aux inputs exist in all wavefront configurations
     if (bounce == 0u) {
-        uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
         aov_albedo[pixel] = float4(s.base_color, float(triangles[tri_idx].material_idx));
         aov_normal[pixel] = float4(ffnormal, 0);
     }
@@ -182,7 +188,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (media_inside(media) && media_walk(media) > 0u) {
         float3 wi_walk;
         float w_walk;
-        bool exits = sss_boundary_sample(s, g, wo, rng_state, wi_walk, w_walk);
+        bool exits = sss_boundary_sample(s, g, wo, sp, wi_walk, w_walk);
         beta *= w_walk;
         uint walk = media_walk(media);
         bool dead = all(beta <= 0.0)
@@ -190,13 +196,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
         if (!dead && bounce > 2u) {
             // same RR policy as surface continuations; bounds TIR ping-pong
             float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
-            if (rand(rng_state) > p)
+            if (sample_1d(sp, SLOT_RR) > p)
                 dead = true;
             else
                 beta /= p;
         }
         if (dead) {
-            path_rng[slot] = rng_state;
+            path_rng[slot] = sp.pcg;
             return;
         }
         media = exits ? media_pack(0u, false, hero, 0u)
@@ -206,7 +212,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
         path_dir[slot] = float4(wi_walk, 0);
         path_throughput[slot] = float4(beta, 0.0);
         path_media[slot] = media;
-        path_rng[slot] = rng_state;
+        path_rng[slot] = sp.pcg;
         queue_push_parity(nxt_parity, slot);
         return;
     }
@@ -271,7 +277,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
 #endif
     if (!restir_here) {
         LightSample ls;
-        if (sample_lights(g.p, rng_state, ls) && ls.pdf > 0.0) {
+        if (sample_lights(g.p, sp, ls) && ls.pdf > 0.0) {
             float bsdf_pdf;
             float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
             if (any(f > 0.0)) {
@@ -290,9 +296,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     // --- 5. BSDF continuation ---------------------------------------------------
-    BsdfSample bs = bsdf_sample(s, g, wo, rng_state);
+    BsdfSample bs = bsdf_sample(s, g, wo, sp);
     if (bs.pdf <= 0.0 || all(bs.f <= 0.0)) {
-        path_rng[slot] = rng_state;
+        path_rng[slot] = sp.pcg;
         return; // absorbed
     }
     beta *= bs.f / bs.pdf;
@@ -300,8 +306,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     // --- 6. Russian roulette after bounce 2 --------------------------------------
     if (bounce > 2u) {
         float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
-        if (rand(rng_state) > p) {
-            path_rng[slot] = rng_state;
+        if (sample_1d(sp, SLOT_RR) > p) {
+            path_rng[slot] = sp.pcg;
             return;
         }
         beta /= p;
@@ -332,6 +338,6 @@ void main(uint3 tid: SV_DispatchThreadID) {
     path_dir[slot] = float4(bs.wi, 0);
     path_throughput[slot] = float4(beta, bs.is_delta ? 0.0 : bs.pdf);
     path_media[slot] = media;
-    path_rng[slot] = rng_state;
+    path_rng[slot] = sp.pcg;
     queue_push_parity(nxt_parity, slot);
 }

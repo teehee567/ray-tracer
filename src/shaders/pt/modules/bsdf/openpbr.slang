@@ -27,6 +27,7 @@
 import layouts;
 import sampling;
 import rng;
+import sampler;
 import fresnel;
 import ggx;
 import diffuse_eon;
@@ -471,7 +472,7 @@ float bsdf_pdf(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, float3 wi_world
     return pdf;
 }
 
-BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout uint rng_state) {
+BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout PathSampler sp) {
     BsdfSample bs;
     bs.wi = float3(0, 0, 1);
     bs.f = float3(0, 0, 0);
@@ -480,7 +481,7 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
     bs.is_delta = false;
 
     // geometry_opacity: stochastic passthrough, excluded from MIS (§3.13)
-    if (s.geometry_opacity < 1.0 && rand(rng_state) >= s.geometry_opacity) {
+    if (s.geometry_opacity < 1.0 && sample_1d(sp, SLOT_BSDF_OPACITY) >= s.geometry_opacity) {
         bs.wi = -wo_world;
         bs.f = float3(1, 1, 1);
         bs.pdf = 1.0;
@@ -505,7 +506,7 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
         return bs;
 
     // pick a lobe from the selection CDF
-    float pick = rand(rng_state);
+    float pick = sample_1d(sp, SLOT_BSDF_LOBE);
     uint lobe = N_LOBES - 1;
     float cdf = 0.0;
     for (uint i = 0; i < N_LOBES; i++) {
@@ -519,16 +520,18 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
     float3 wi;
     if (lobe == LOBE_FUZZ) {
         float pdf_ltc;
-        wi = fuzz_sample(wo, s.fuzz_roughness, float2(rand(rng_state), rand(rng_state)), pdf_ltc);
+        wi = fuzz_sample(wo, s.fuzz_roughness, sample_2d(sp, SLOT_BSDF_UV), pdf_ltc);
         if (pdf_ltc <= 0.0)
             return bs;
     } else if (lobe == LOBE_DIFF) {
-        wi = sample_cosine_hemisphere(rand(rng_state), rand(rng_state));
+        float2 xi = sample_2d(sp, SLOT_BSDF_UV);
+        wi = sample_cosine_hemisphere(xi.x, xi.y);
     } else if (lobe == LOBE_SSS) {
         if (s.thin_walled) {
             // diffuse transmission: cosine sample mirrored to the far side;
             // continuous, so the full-mixture eval below scores it
-            float3 wi_up = sample_cosine_hemisphere(rand(rng_state), rand(rng_state));
+            float2 xi = sample_2d(sp, SLOT_BSDF_UV);
+            float3 wi_up = sample_cosine_hemisphere(xi.x, xi.y);
             wi = float3(wi_up.x, wi_up.y, -wi_up.z);
         } else {
             // §3.12 walk entry: refract through the dielectric interface and
@@ -537,7 +540,7 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
             // (chain * S * (1-F(h)) * eta^2 * G2/G1) / w[LOBE_SSS] — the
             // eta^2 cancels against the exit refraction's, so closed shells
             // conserve energy.
-            float3 h = ggx_sample_vndf(wo, c.alpha_spec, float2(rand(rng_state), rand(rng_state)));
+            float3 h = ggx_sample_vndf(wo, c.alpha_spec, sample_2d(sp, SLOT_BSDF_UV));
             float3 fr = dielec_fresnel_eff(c, s, saturate(dot(wo, h)));
             float3 wi_t = refract(-wo, h, c.eta);
             if (all(wi_t == 0.0))
@@ -555,17 +558,17 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout u
             return bs;
         }
     } else if (lobe == LOBE_COAT) {
-        float3 h = ggx_sample_vndf(wo, c.alpha_coat, float2(rand(rng_state), rand(rng_state)));
+        float3 h = ggx_sample_vndf(wo, c.alpha_coat, sample_2d(sp, SLOT_BSDF_UV));
         wi = reflect(-wo, h);
     } else {
-        float3 h = ggx_sample_vndf(wo, c.alpha_spec, float2(rand(rng_state), rand(rng_state)));
+        float3 h = ggx_sample_vndf(wo, c.alpha_spec, sample_2d(sp, SLOT_BSDF_UV));
         if (lobe == LOBE_METAL) {
             wi = reflect(-wo, h);
         } else {
             // dielectric: reflect or refract by Fresnel (TIR => F = 1 => reflect)
             float3 fr = dielec_fresnel_eff(c, s, saturate(dot(wo, h)));
             float q_r = dielec_reflect_prob(luminance(fr), s.transmission_weight);
-            if (rand(rng_state) < q_r) {
+            if (sample_1d(sp, SLOT_BSDF_AUX) < q_r) {
                 wi = reflect(-wo, h);
             } else if (s.thin_walled) {
                 // thin-walled: straight through, no bend, no medium — a delta

@@ -10,6 +10,7 @@ import layouts;
 import bindings;
 import sampling;
 import rng;
+import sampler;
 
 // Importance of a cluster as seen from p: power * cos(theta') / d^2 with the
 // conservative angle subtraction theta' = max(theta_w - theta_o - theta_u, 0);
@@ -45,7 +46,11 @@ float light_node_importance(LightTreeNode nd, float3 p) {
 // Picks an emissive triangle with probability = product of the per-level
 // importance ratios; false when the set is empty or importance dies (which
 // only happens when no cluster can contribute at p).
-bool light_tree_sample(float3 p, inout uint rng_state, out uint e_idx, out float pmf) {
+//
+// Low-discrepancy modes rescale ONE stratified float down the descent (pbrt
+// SampleDiscrete style) so the pick stays a single dimension; PCG mode draws
+// a fresh rand per level, bit-identical to the pre-sampler renderer.
+bool light_tree_sample(float3 p, float u, inout PathSampler sp, out uint e_idx, out float pmf) {
     e_idx = 0;
     pmf = 0.0;
     uint n, stride;
@@ -70,15 +75,35 @@ bool light_tree_sample(float3 p, inout uint rng_state, out uint e_idx, out float
         if (wsum <= 0.0)
             return false;
         float pl = wl / wsum;
-        if (rand(rng_state) < pl) {
+        float ul;
+        if (sp.mode == SAMPLER_PCG)
+            ul = rand(sp.pcg);
+        else
+            ul = u;
+        if (ul < pl) {
             node = nd.left;
             acc *= pl;
+            u = min(ul / pl, ONE_MINUS_EPS);
         } else {
             node = nd.right;
             acc *= 1.0 - pl;
+            u = min((ul - pl) / (1.0 - pl), ONE_MINUS_EPS);
         }
+        // the rescaled float loses ~1 mantissa bit per level: refresh from
+        // the PCG fallback before precision dies on pathologically deep trees
+        if (sp.mode != SAMPLER_PCG && (depth & 15u) == 15u)
+            u = sample_fallback_1d(sp);
     }
     return false;
+}
+
+// Legacy PCG signature (ReSTIR candidate generation): one rand per level,
+// exactly the original stream.
+bool light_tree_sample(float3 p, inout uint rng_state, out uint e_idx, out float pmf) {
+    PathSampler sp = sampler_from_pcg(rng_state);
+    bool ok = light_tree_sample(p, 0.0, sp, e_idx, pmf);
+    rng_state = sp.pcg;
+    return ok;
 }
 
 // Probability that light_tree_sample(p) picks emissive tri e_idx: the same

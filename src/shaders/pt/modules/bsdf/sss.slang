@@ -6,6 +6,7 @@
 // tracked in path_media's walk-depth bits.
 import sampling;
 import rng;
+import sampler;
 import fresnel;
 import ggx;
 import coat;
@@ -45,7 +46,7 @@ MediumParams sss_medium_from_surface(OpenPBRSurface s) {
 // against the branch selection probability. Thin film is ignored from the
 // inside (documented approximation).
 bool sss_boundary_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world,
-                         inout uint rng_state, out float3 wi_world, out float weight) {
+                         inout PathSampler sp, out float3 wi_world, out float weight) {
     wi_world = wo_world;
     weight = 0.0;
 
@@ -65,10 +66,10 @@ bool sss_boundary_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world,
     float ior = remap_specular_ior(max(s.specular_ior, 1.0 + 1e-4), s.specular_weight);
     float eta = ior; // exiting: n(interior) / n(outside)
 
-    float3 h = ggx_sample_vndf(wo, alpha, float2(rand(rng_state), rand(rng_state)));
+    float3 h = ggx_sample_vndf(wo, alpha, sample_2d(sp, SLOT_BSDF_UV));
     float f = fresnel_dielectric(saturate(dot(wo, h)), eta);
 
-    bool exits = rand(rng_state) >= f;
+    bool exits = sample_1d(sp, SLOT_BSDF_AUX) >= f;
     float3 wi;
     if (exits) {
         wi = refract(-wo, h, eta);

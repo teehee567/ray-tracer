@@ -30,6 +30,43 @@ impl RenderMode {
     }
 }
 
+/// Path-sampling sequence (mirrors SAMPLER_* in sampler.slang).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SamplerMode {
+    /// Legacy hashed-PCG white noise.
+    #[default]
+    Pcg,
+    /// Stateless Sobol–Burley (hash-based Owen scrambling, Burley 2020).
+    Sobol,
+    /// Sobol–Burley with blue-noise pixel ordering (Ahmed–Wonka, Cycles 4.x).
+    SobolBlueNoise,
+}
+
+impl SamplerMode {
+    pub const ALL: [SamplerMode; 3] = [
+        SamplerMode::Pcg,
+        SamplerMode::Sobol,
+        SamplerMode::SobolBlueNoise,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SamplerMode::Pcg => "PCG (white noise)",
+            SamplerMode::Sobol => "Sobol\u{2013}Burley",
+            SamplerMode::SobolBlueNoise => "Sobol\u{2013}Burley + blue noise",
+        }
+    }
+
+    /// The CameraData.sampler_mode value.
+    pub fn as_u32(self) -> u32 {
+        match self {
+            SamplerMode::Pcg => 0,
+            SamplerMode::Sobol => 1,
+            SamplerMode::SobolBlueNoise => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PushRender {
     SaveFrame {
@@ -50,6 +87,8 @@ pub enum PushRender {
     SetMaxBounces(u32),
     /// Hardware ray query (VK_KHR_ray_query) instead of the software BVH.
     SetHwRayQuery(bool),
+    /// Path-sampling sequence (PCG / Sobol–Burley / + blue noise).
+    SetSamplerMode(SamplerMode),
 }
 
 pub enum PushGui {
@@ -108,6 +147,7 @@ pub struct GuiData {
     pub scene_error: Option<String>,
 
     pub render_mode: RenderMode,
+    pub sampler_mode: SamplerMode,
     pub restir_di: bool,
     /// Unbiased ReSTIR reuse (Alg. 6 / GRIS); off = biased 1/M merge.
     pub restir_unbiased: bool,
