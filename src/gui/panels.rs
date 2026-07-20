@@ -144,10 +144,11 @@ impl GuiPanels {
         egui::CollapsingHeader::new("Wavefront breakdown")
             .default_open(false)
             .show(ui, |ui| {
-                let rows: [(&str, f64); 7] = [
+                let rows: [(&str, f64); 8] = [
                     ("Raygen", perf.raygen_ms),
                     ("Intersect", perf.intersect_ms),
-                    ("ReSTIR", perf.restir_ms),
+                    ("ReSTIR DI", perf.restir_ms),
+                    ("ReSTIR GI", perf.restir_gi_ms),
                     ("Shade", perf.shade_ms),
                     ("Shadow", perf.shadow_ms),
                     ("Accumulate", perf.accumulate_ms),
@@ -227,7 +228,14 @@ impl GuiPanels {
                 let _ = self.send(PushRender::SetRestirDi(gui_data.restir_di));
             }
 
-            if gui_data.restir_di {
+            let previous_restir_gi = gui_data.restir_gi;
+            ui.checkbox(&mut gui_data.restir_gi, "ReSTIR GI")
+                .on_hover_text("Resample indirect (secondary-bounce) samples across space + time (Ouyang 2021). Needs >=2 bounces.");
+            if gui_data.restir_gi != previous_restir_gi {
+                let _ = self.send(PushRender::SetRestirGi(gui_data.restir_gi));
+            }
+
+            if gui_data.restir_di || gui_data.restir_gi {
                 let previous_unbiased = gui_data.restir_unbiased;
                 ui.checkbox(&mut gui_data.restir_unbiased, "Unbiased reuse")
                     .on_hover_text("Alg. 6 / GRIS 1/Z bias correction (off = biased 1/M merge, faster but darkens edges)");

@@ -81,6 +81,8 @@ pub enum PushRender {
     SetRenderMode(RenderMode),
     /// ReSTIR DI on the wavefront path (off = plain NEE ground truth).
     SetRestirDi(bool),
+    /// ReSTIR GI (indirect resampling) on the wavefront path.
+    SetRestirGi(bool),
     /// Unbiased ReSTIR reuse (Alg. 6 / GRIS 1/Z) vs the biased 1/M merge.
     SetRestirUnbiased(bool),
     /// Bounce cap of the path-trace loop (clamped to 1..=MAX_BOUNCES).
@@ -149,6 +151,8 @@ pub struct GuiData {
     pub render_mode: RenderMode,
     pub sampler_mode: SamplerMode,
     pub restir_di: bool,
+    /// ReSTIR GI (indirect resampling); needs >=2 bounces.
+    pub restir_gi: bool,
     /// Unbiased ReSTIR reuse (Alg. 6 / GRIS); off = biased 1/M merge.
     pub restir_unbiased: bool,
     /// Path-trace bounce cap (slider, 1..=MAX_BOUNCES).

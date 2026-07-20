@@ -9,7 +9,8 @@ use ash::{Device, vk};
 use crate::vulkan::core::commands::with_single_time;
 use crate::vulkan::core::context::VulkanContext;
 
-/// begin stamp + lut_bake + raygen + 2 restir + 3 per bounce (<=32) + accumulate
+/// begin stamp + lut_bake + raygen + 2 restir DI + 3 restir GI + 3 per bounce
+/// (<=32) + accumulate
 pub const MAX_QUERIES_PER_SLOT: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,9 @@ pub enum StageTag {
     Intersect(u32),
     RestirTemporal,
     RestirSpatial,
+    RestirGiTemporal,
+    RestirGiSpatial,
+    RestirGiResolve,
     Shade(u32),
     Shadow(u32),
     Accumulate,
@@ -30,6 +34,7 @@ pub struct StageBreakdown {
     pub raygen_ms: f64,
     pub intersect_ms: f64,
     pub restir_ms: f64,
+    pub restir_gi_ms: f64,
     pub shade_ms: f64,
     pub shadow_ms: f64,
     pub accumulate_ms: f64,
@@ -164,6 +169,9 @@ impl StageTimer {
                     out.per_bounce[*b as usize][0] += ms;
                 }
                 StageTag::RestirTemporal | StageTag::RestirSpatial => out.restir_ms += ms,
+                StageTag::RestirGiTemporal
+                | StageTag::RestirGiSpatial
+                | StageTag::RestirGiResolve => out.restir_gi_ms += ms,
                 StageTag::Shade(b) => {
                     out.shade_ms += ms;
                     out.per_bounce[*b as usize][1] += ms;

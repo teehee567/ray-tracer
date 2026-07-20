@@ -60,6 +60,8 @@ pub struct VulkanRenderer {
     render_mode: RenderMode,
     /// ReSTIR DI on the wavefront path; off = plain NEE ground truth.
     restir_di: bool,
+    /// ReSTIR GI (indirect resampling) on the wavefront path; needs >=2 bounces.
+    restir_gi: bool,
     /// Unbiased ReSTIR reuse (Alg. 6 / GRIS 1/Z); off = biased 1/M merge.
     restir_unbiased: bool,
     /// Bounce cap of the wavefront host loop (and mega's, via the camera UBO).
@@ -135,6 +137,8 @@ impl VulkanRenderer {
             gui_sender: None,
             render_mode: RenderMode::default(),
             restir_di: true,
+            // off by default until the unbiased path (M4) is signed off
+            restir_gi: false,
             restir_unbiased: true,
             max_bounces: 8,
             // default to hardware traversal wherever it exists
@@ -312,11 +316,12 @@ impl VulkanRenderer {
             if let Some(b) = self.stage_timer.last_breakdown() {
                 println!(
                     "[stage] total {:6.1}ms | raygen {:5.1} intersect {:6.1} restir {:5.1} \
-                     shade {:6.1} shadow {:6.1} accum {:4.1} other {:4.1} | fps {:.1}",
+                     gi {:5.1} shade {:6.1} shadow {:6.1} accum {:4.1} other {:4.1} | fps {:.1}",
                     b.total_ms,
                     b.raygen_ms,
                     b.intersect_ms,
                     b.restir_ms,
+                    b.restir_gi_ms,
                     b.shade_ms,
                     b.shadow_ms,
                     b.accumulate_ms,
@@ -346,6 +351,10 @@ impl VulkanRenderer {
             self.update_uniform_buffer(frame_index)?;
         }
         let restir = self.restir_di && mode == PtDispatch::Wavefront;
+        // GI needs a bounce-1 shade to record x_s; below 2 bounces there is no
+        // indirect sample and the stale-vertex hazard would surface.
+        let restir_gi =
+            self.restir_gi && mode == PtDispatch::Wavefront && self.max_bounces >= 2;
         // frame == 0 covers every invalidation path (camera/scene/resize/
         // reload all reset the accumulation counter)
         let history_valid = self.frame > 0;
@@ -359,6 +368,7 @@ impl VulkanRenderer {
             self.compute_timer.query_pool(),
             mode,
             restir,
+            restir_gi,
             self.restir_unbiased,
             history_valid,
             self.max_bounces,
@@ -413,6 +423,14 @@ impl VulkanRenderer {
                     // restart accumulation: the two estimators may not match
                     // exactly (documented ReSTIR bias stance)
                     self.reset_accumulator();
+                }
+                PushRender::SetRestirGi(enabled) => {
+                    if *enabled != self.restir_gi {
+                        self.restir_gi = *enabled;
+                        // frame == 0 also drops HISTORY_VALID, so the stale
+                        // G-buffer/reservoir on toggle can't be reused
+                        self.reset_accumulator();
+                    }
                 }
                 PushRender::SetRestirUnbiased(enabled) => {
                     if *enabled != self.restir_unbiased {

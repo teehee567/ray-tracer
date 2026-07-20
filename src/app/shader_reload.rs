@@ -207,9 +207,13 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
         lut_bake: read("pt_lut_bake.spv")?,
         restir_temporal: read("pt_restir_di_temporal.spv")?,
         restir_spatial: read("pt_restir_di_spatial.spv")?,
+        restir_gi_temporal: read("pt_restir_gi_temporal.spv")?,
+        restir_gi_spatial: read("pt_restir_gi_spatial.spv")?,
+        restir_gi_resolve: read("pt_restir_gi_resolve.spv")?,
         intersect_hw: read_opt("pt_intersect_hw.spv"),
         shadow_hw: read_opt("pt_shadow_hw.spv"),
         restir_temporal_hw: read_opt("pt_restir_di_temporal_hw.spv"),
+        restir_gi_resolve_hw: read_opt("pt_restir_gi_resolve_hw.spv"),
     })
 }
 

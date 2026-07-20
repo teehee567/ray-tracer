@@ -9,8 +9,10 @@ import layouts;
 import bindings;
 import rng;
 import sampling;
+import sampler;
 import camera;
 import queues;
+import restir_gi_common;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -41,7 +43,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     uint rng_state = seed_rng(slot, cam.frame);
-    Ray ray = generate_ray(tid.xy, rng_state);
+    // generate_ray takes the full sampler so camera AA/lens draws use the
+    // selected sequence (PCG mode returns rand()-equivalent draws).
+    PathSampler sp = make_path_sampler(tid.xy, cam.frame, 0u, rng_state, cam.sampler_mode);
+    Ray ray = generate_ray(tid.xy, sp);
+    rng_state = sp.pcg;
 
     path_origin[slot] = float4(ray.origin, 0);
     path_dir[slot] = float4(ray.direction, 0);
@@ -50,4 +56,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
     path_media[slot] = 0;                       // vacuum
     path_rng[slot] = rng_state;
     ray_queue_a[slot] = slot;
+
+    // ReSTIR GI: clear the per-frame sample channels. b0-miss pixels never
+    // reach the rebase, so a stale beta1 must not leak into the reservoir.
+    if ((pt_push.flags & PT_FLAG_RESTIR_GI) != 0u) {
+        path_gi_beta1[slot] = float4(0, 0, 0, 0);
+        path_gi_radiance[slot] = float4(0, 0, 0, 0);
+    }
 }

@@ -6,6 +6,7 @@ import layouts;
 import bindings;
 import bvh;
 import queues;
+import restir_gi_common; // path_gi_radiance for ReSTIR GI routing
 #ifdef PT_HW_RQ
 import trace_hw;
 #endif
@@ -23,7 +24,14 @@ void main(uint3 tid: SV_DispatchThreadID) {
     bool occluded = trace_occluded(r.origin, r.dir, r.t_max);
 #endif
     if (!occluded) {
-        float4 acc = path_radiance[r.pixel];
-        path_radiance[r.pixel] = float4(acc.xyz + r.contribution, acc.w);
+        // GI-routed NEE (b >= 1 on a GI-active path) is part of L_o(x_s->x_v);
+        // everything else is this pixel's own radiance. One writer per buffer.
+        if (r.gi_route != 0.0) {
+            float4 acc = path_gi_radiance[r.pixel];
+            path_gi_radiance[r.pixel] = float4(acc.xyz + r.contribution, acc.w);
+        } else {
+            float4 acc = path_radiance[r.pixel];
+            path_radiance[r.pixel] = float4(acc.xyz + r.contribution, acc.w);
+        }
     }
 }

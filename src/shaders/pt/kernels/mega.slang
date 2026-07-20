@@ -11,6 +11,7 @@ import layouts;
 import bindings;
 import rng;
 import sampling;
+import sampler;
 import camera;
 import bvh;
 import lights;
@@ -20,7 +21,7 @@ import surface;
 
 static const float EPS = 0.001;
 
-float3 path_trace(Ray primary, inout uint rng_state) {
+float3 path_trace(Ray primary, inout PathSampler sp) {
     float3 radiance = float3(0, 0, 0);
     float3 beta = float3(1, 1, 1); // path throughput
     // Solid-angle pdf of the BSDF sample that produced the current ray;
@@ -33,6 +34,7 @@ float3 path_trace(Ray primary, inout uint rng_state) {
 
     // runtime bounce cap, shared with the wavefront host loop
     for (uint bounce = 0; bounce < cam.max_bounces; bounce++) {
+        sampler_set_bounce(sp, bounce); // rebase the shared sampler per bounce
         Hit hit = trace_closest(ro, rd);
 
         if (hit.tri == INVALID_INDEX) {
@@ -71,7 +73,7 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         // Next-event estimation (transmissive NEE included: bsdf_eval scores
         // light directions on either side of the surface).
         LightSample ls;
-        if (sample_lights(g.p, rng_state, ls) && ls.pdf > 0.0) {
+        if (sample_lights(g.p, sp, ls) && ls.pdf > 0.0) {
             float bsdf_pdf;
             float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
             if (any(f > 0.0)) {
@@ -83,7 +85,7 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         }
 
         // BSDF continuation.
-        BsdfSample bs = bsdf_sample(s, g, wo, rng_state);
+        BsdfSample bs = bsdf_sample(s, g, wo, sp);
         if (bs.pdf <= 0.0 || all(bs.f <= 0.0)) {
             break; // absorbed
         }
@@ -93,7 +95,7 @@ float3 path_trace(Ray primary, inout uint rng_state) {
         // Russian roulette after bounce 2.
         if (bounce > 2) {
             float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
-            if (rand(rng_state) > p)
+            if (sample_1d(sp, SLOT_RR) > p)
                 break;
             beta /= p;
         }
@@ -118,8 +120,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint pixel_index = tid.y * cam.resolution.x + tid.x;
     uint rng_state = seed_rng(pixel_index, cam.frame);
 
-    Ray ray = generate_ray(tid.xy, rng_state);
-    float3 color = suppress_fireflies(path_trace(ray, rng_state), 50.0);
+    // one sampler for the whole path (rebased per bounce inside path_trace), so
+    // the megakernel reference runs the exact same sampler as the wavefront.
+    PathSampler sp = make_path_sampler(tid.xy, cam.frame, 0u, rng_state, cam.sampler_mode);
+    Ray ray = generate_ray(tid.xy, sp);
+    float3 color = suppress_fireflies(path_trace(ray, sp), 50.0);
 
     int2 coord = int2(tid.xy);
     float4 next;

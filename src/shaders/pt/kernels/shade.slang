@@ -26,6 +26,8 @@ import sss;
 import gbuffer;
 #ifdef PT_RESTIR
 import reservoir;
+import restir_gi_common;
+import coat; // coat_roughen_base for the GI-owned G-buffer write
 #endif
 
 static const float EPS = 0.001;
@@ -34,6 +36,15 @@ void store_radiance(uint slot, float3 add) {
     float4 acc = path_radiance[slot];
     path_radiance[slot] = float4(acc.xyz + add, acc.w);
 }
+
+#ifdef PT_RESTIR
+// ReSTIR GI: L_o(x_s -> x_v) accumulator — b1 NEE and every bounce>=2
+// contribution on a GI-active path (rebased measure, beta1 excluded).
+void store_gi_radiance(uint slot, float3 add) {
+    float4 acc = path_gi_radiance[slot];
+    path_gi_radiance[slot] = float4(acc.xyz + add, acc.w);
+}
+#endif
 
 // Interior transport (§3.11). Returns true when the segment ended on a
 // volume event (continuation already pushed / path finished this bounce).
@@ -114,6 +125,30 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint tri_idx = asuint(hit_raw.w);
     bool missed = tri_idx == INVALID_INDEX;
 
+    // ReSTIR GI recording state (§Phase 5). gb.xyz = beta1 (the stashed b0
+    // throughput), gb.w = b0 pdf; gi_active means this pixel's b0 chose a
+    // reconnectable lobe, so bounce>=1 contributions split into direct (refold
+    // beta1 -> path_radiance) vs L_o (-> path_gi_radiance).
+    bool gi_active = false;
+    float4 gb = float4(0, 0, 0, 0);
+#ifdef PT_RESTIR
+    bool gi_on = (pt_push.flags & PT_FLAG_RESTIR_GI) != 0u;
+    // shade owns the primary-hit G-buffer only when ReSTIR DI (which normally
+    // writes it between intersect0 and shade0) is not running.
+    bool gi_writes_gbuffer = gi_on && (pt_push.flags & PT_FLAG_RESTIR_DI) == 0u;
+    if (gi_on && bounce >= 1u) {
+        gb = path_gi_beta1[slot];
+        gi_active = gb.w > 0.0;
+    }
+    // Stash the primary hit + ray so the resolve pass can re-derive the full
+    // OpenPBR surface (path_hit/origin/dir are overwritten after b0). Written
+    // for misses too, so a now-miss pixel never resolves a stale hit.
+    if (gi_on && bounce == 0u) {
+        gi_prim_hit[slot] = hit_raw;
+        gi_prim_dir[slot] = float4(rd, 0);
+    }
+#endif
+
     // --- 0. interior medium --------------------------------------------------
     if (media_inside(media)) {
         if (medium_step(slot, nxt_parity, ro, rd, beta, media, missed ? INF : t_hit, sp))
@@ -136,6 +171,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
             // denoiser AOVs for environment pixels: albedo 1, no normal
             aov_albedo[pixel] = float4(1, 1, 1, 0);
             aov_normal[pixel] = float4(0, 0, 0, 0);
+#ifdef PT_RESTIR
+            if (gi_writes_gbuffer)
+                gbuffer_write_miss(pixel, cam.frame);
+#endif
         }
         // MIS against env NEE (sample_lights / bounce-0 ReSTIR candidates
         // compete for the same environment radiance) — mirrors step 3's
@@ -147,7 +186,19 @@ void main(uint3 tid: SV_DispatchThreadID) {
             if (e_pdf > 0.0)
                 mis_w = power_heuristic(prev_pdf, e_pdf);
         }
-        store_radiance(slot, mis_w * beta * skybox.SampleLevel(rd, 0).rgb);
+        float3 env_c = mis_w * beta * skybox.SampleLevel(rd, 0).rgb;
+#ifdef PT_RESTIR
+        if (gi_active && bounce == 1u) {
+            // env seen through the b0 BSDF = direct light at x_v (BSDF arm,
+            // MIS-paired with b0 env-NEE / ReSTIR DI). Refold beta1, keep in
+            // path_radiance, and invalidate the GI sample (no x_s surface).
+            store_radiance(slot, gb.xyz * env_c);
+            path_gi_beta1[slot] = float4(gb.xyz, 0.0); // invalidate (no x_s)
+        } else if (gi_active) {
+            store_gi_radiance(slot, env_c); // b >= 2: part of L_o
+        } else
+#endif
+            store_radiance(slot, env_c);
         path_rng[slot] = sp.pcg;
         return;
     }
@@ -174,11 +225,27 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float3 wo = -rd;
     float3 ffnormal = dot(g.n, rd) <= 0.0 ? g.n : -g.n;
 
+#ifdef PT_RESTIR
+    // ReSTIR GI sample point: the b1 hit is x_s. Recorded before any absorb/RR
+    // exit so an absorbed-at-b1 path still yields a valid zero-radiance sample.
+    if (gi_active && bounce == 1u)
+        path_gi_vertex[slot] = float4(g.p, asfloat(oct16_pack(ffnormal)));
+#endif
+
     // --- 2.5 denoiser AOVs at b == 0 (M-D) — every primary hit lands here,
     // hit or ReSTIR, so OIDN aux inputs exist in all wavefront configurations
     if (bounce == 0u) {
         aov_albedo[pixel] = float4(s.base_color, float(triangles[tri_idx].material_idx));
         aov_normal[pixel] = float4(ffnormal, 0);
+#ifdef PT_RESTIR
+        // Own the primary-hit G-buffer when ReSTIR DI isn't running to write it
+        // (the GI passes read gbuf_pos/gbuf_geom). Fields match restir_surface.
+        if (gi_writes_gbuffer) {
+            float rough = coat_roughen_base(s.specular_roughness, s.coat_roughness, s.coat_weight);
+            gbuffer_write(pixel, cam.frame, g.p, t_hit, ffnormal, rough,
+                          s.base_color, triangles[tri_idx].material_idx);
+        }
+#endif
     }
 
     // --- 2.7 SSS walk boundary (§3.12): a path inside the subsurface medium
@@ -194,8 +261,14 @@ void main(uint3 tid: SV_DispatchThreadID) {
         bool dead = all(beta <= 0.0)
                  || (!exits && walk >= SSS_MAX_WALK_DEPTH); // cap: kill (documented energy loss)
         if (!dead && bounce > 2u) {
-            // same RR policy as surface continuations; bounds TIR ping-pong
-            float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
+            // same RR policy as surface continuations; bounds TIR ping-pong.
+            // On a GI-active path beta is rebased, so weigh RR by the true
+            // throughput (beta * beta1) to keep kill rates identical to vanilla.
+            float3 rr_beta = beta;
+#ifdef PT_RESTIR
+            if (gi_active) rr_beta = beta * gb.xyz;
+#endif
+            float p = clamp(max(rr_beta.r, max(rr_beta.g, rr_beta.b)), 0.05, 0.95);
             if (sample_1d(sp, SLOT_RR) > p)
                 dead = true;
             else
@@ -227,7 +300,18 @@ void main(uint3 tid: SV_DispatchThreadID) {
             if (l_pdf > 0.0)
                 mis_w = power_heuristic(prev_pdf, l_pdf);
         }
-        store_radiance(slot, mis_w * beta * emitted);
+        float3 emit_c = mis_w * beta * emitted;
+#ifdef PT_RESTIR
+        if (gi_active && bounce == 1u)
+            // emission at x_s is direct light at x_v (BSDF arm); refold beta1.
+            // L_o excludes it, so the GI sample stays valid (the path scatters
+            // onward). MIS unchanged: prev_pdf still carries the b0 pdf.
+            store_radiance(slot, gb.xyz * emit_c);
+        else if (gi_active)
+            store_gi_radiance(slot, emit_c); // b >= 2: part of L_o
+        else
+#endif
+            store_radiance(slot, emit_c);
     }
 
     // --- 4. direct lighting: ReSTIR reservoir at b == 0, NEE otherwise ---------
@@ -269,7 +353,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 sr.dir = wi_r;
                 sr.pixel = slot;
                 sr.contribution = c;
-                sr._pad = 0.0;
+                sr.gi_route = 0.0; // b0 direct lighting is never GI
                 shadow_push(sr);
             }
         }
@@ -289,7 +373,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 sr.dir = ls.dir;
                 sr.pixel = slot;
                 sr.contribution = beta * f * ls.radiance * mis_w / ls.pdf;
-                sr._pad = 0.0;
+                // GI-active b >= 1 NEE is direct light at x_s -> route to L_o.
+                // (gi_active is only ever true for bounce >= 1.)
+                sr.gi_route = gi_active ? 1.0 : 0.0;
                 shadow_push(sr);
             }
         }
@@ -301,11 +387,39 @@ void main(uint3 tid: SV_DispatchThreadID) {
         path_rng[slot] = sp.pcg;
         return; // absorbed
     }
+#ifdef PT_RESTIR
+    if (gi_on && bounce == 0u) {
+        // ReSTIR GI rebase: stash the full b0 throughput (beta may carry a
+        // hero/dispersion mask) as beta1 and reset the carried throughput to 1,
+        // so every bounce>=1 contribution accumulates in L_o's (x_s) measure.
+        // Only a non-delta reflect lobe reconnects; a dispersive (hero-locked)
+        // surface is excluded so resolve's non-dispersive eval can't mismatch.
+        if (!bs.is_delta && bs.event == EVENT_REFLECT && hero == 0u) {
+            path_gi_beta1[slot] = float4(beta * bs.f / bs.pdf, bs.pdf);
+            beta = float3(1, 1, 1);
+            gi_prim_dir[slot] = float4(rd, 1.0); // mark reconnectable: resolve may add GI
+        } else {
+            // not reconnectable: indirect stays in path_radiance (vanilla), so
+            // resolve must skip this pixel even if reuse fills its reservoir.
+            path_gi_beta1[slot] = float4(0, 0, 0, 0);
+            beta *= bs.f / bs.pdf;
+        }
+    } else {
+        beta *= bs.f / bs.pdf;
+    }
+#else
     beta *= bs.f / bs.pdf;
+#endif
 
     // --- 6. Russian roulette after bounce 2 --------------------------------------
     if (bounce > 2u) {
-        float p = clamp(max(beta.r, max(beta.g, beta.b)), 0.05, 0.95);
+        // Weigh RR by the true throughput (beta * beta1 when GI-rebased) so
+        // kill rates match vanilla; still divide the rebased beta.
+        float3 rr_beta = beta;
+#ifdef PT_RESTIR
+        if (gi_active) rr_beta = beta * gb.xyz;
+#endif
+        float p = clamp(max(rr_beta.r, max(rr_beta.g, rr_beta.b)), 0.05, 0.95);
         if (sample_1d(sp, SLOT_RR) > p) {
             path_rng[slot] = sp.pcg;
             return;

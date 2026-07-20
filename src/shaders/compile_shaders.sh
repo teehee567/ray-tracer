@@ -45,8 +45,15 @@ SLANG_FLAGS="-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major -I
 "$SLANGC" ./src/shaders/pt/kernels/restir_di_temporal.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_restir_di_temporal.spv"
 "$SLANGC" ./src/shaders/pt/kernels/restir_di_spatial.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_restir_di_spatial.spv"
 
+# ReSTIR GI (Phase 5 / M-H). Temporal/spatial trace nothing; resolve does a
+# full OpenPBR eval (-DPT_LUTS) and a visibility ray (HW variant below).
+"$SLANGC" ./src/shaders/pt/kernels/restir_gi_temporal.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_restir_gi_temporal.spv"
+"$SLANGC" ./src/shaders/pt/kernels/restir_gi_spatial.slang $SLANG_FLAGS -o "$OUTPUT_DIR/pt_restir_gi_spatial.spv"
+"$SLANGC" ./src/shaders/pt/kernels/restir_gi_resolve.slang $SLANG_FLAGS -DPT_LUTS -o "$OUTPUT_DIR/pt_restir_gi_resolve.spv"
+
 # Hardware ray-query variants (VK_KHR_ray_query, SPV_KHR_ray_query). Same
 # kernels with -DPT_HW_RQ; selected at runtime when the device supports it.
 "$SLANGC" ./src/shaders/pt/kernels/intersect.slang $SLANG_FLAGS -DPT_HW_RQ -o "$OUTPUT_DIR/pt_intersect_hw.spv"
 "$SLANGC" ./src/shaders/pt/kernels/shadow.slang $SLANG_FLAGS -DPT_HW_RQ -o "$OUTPUT_DIR/pt_shadow_hw.spv"
 "$SLANGC" ./src/shaders/pt/kernels/restir_di_temporal.slang $SLANG_FLAGS -DPT_HW_RQ -o "$OUTPUT_DIR/pt_restir_di_temporal_hw.spv"
+"$SLANGC" ./src/shaders/pt/kernels/restir_gi_resolve.slang $SLANG_FLAGS -DPT_LUTS -DPT_HW_RQ -o "$OUTPUT_DIR/pt_restir_gi_resolve_hw.spv"

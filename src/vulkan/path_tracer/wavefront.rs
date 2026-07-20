@@ -52,6 +52,7 @@ const HEADER_RESET_SIZE: u64 = 8;
 const FLAG_RESTIR_DI: u32 = 1;
 const FLAG_HISTORY_VALID: u32 = 2;
 const FLAG_RESTIR_UNBIASED: u32 = 4;
+const FLAG_RESTIR_GI: u32 = 8;
 
 const RAYGEN_SPV: &[u8] = include_bytes!("../../shaders/out/pt_raygen.spv");
 const INTERSECT_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect.spv");
@@ -61,10 +62,15 @@ const ACCUMULATE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_accumulate.sp
 const LUT_BAKE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_lut_bake.spv");
 const RESTIR_TEMPORAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_temporal.spv");
 const RESTIR_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di_spatial.spv");
+const RESTIR_GI_TEMPORAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_temporal.spv");
+const RESTIR_GI_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_spatial.spv");
+const RESTIR_GI_RESOLVE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_resolve.spv");
 const INTERSECT_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect_hw.spv");
 const SHADOW_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_shadow_hw.spv");
 const RESTIR_TEMPORAL_HW_SPV: &[u8] =
     include_bytes!("../../shaders/out/pt_restir_di_temporal_hw.spv");
+const RESTIR_GI_RESOLVE_HW_SPV: &[u8] =
+    include_bytes!("../../shaders/out/pt_restir_gi_resolve_hw.spv");
 
 /// Prev-camera pose for ReSTIR reprojection (reservoir.slang RestirCamera).
 /// One host-visible copy per frame in flight, written with the camera UBO.
@@ -84,14 +90,19 @@ struct Pipelines {
     lut_bake: vk::Pipeline,
     restir_temporal: vk::Pipeline,
     restir_spatial: vk::Pipeline,
+    restir_gi_temporal: vk::Pipeline,
+    restir_gi_spatial: vk::Pipeline,
+    restir_gi_resolve: vk::Pipeline,
 }
 
-/// Hardware ray-query replacements for the three tracing kernels; the other
-/// five pipelines are shared with the software set.
+/// Hardware ray-query replacements for the tracing kernels; the rest are
+/// shared with the software set. GI temporal/spatial trace nothing (SW-only);
+/// only GI resolve has a visibility ray, hence an HW variant.
 struct HwPipelines {
     intersect: vk::Pipeline,
     shadow: vk::Pipeline,
     restir_temporal: vk::Pipeline,
+    restir_gi_resolve: vk::Pipeline,
 }
 
 impl HwPipelines {
@@ -100,10 +111,11 @@ impl HwPipelines {
         layout: vk::PipelineLayout,
         set: &PtShaderSet,
     ) -> Result<Option<Self>> {
-        let (Some(intersect), Some(shadow), Some(restir_temporal)) = (
+        let (Some(intersect), Some(shadow), Some(restir_temporal), Some(restir_gi_resolve)) = (
             set.intersect_hw.as_ref(),
             set.shadow_hw.as_ref(),
             set.restir_temporal_hw.as_ref(),
+            set.restir_gi_resolve_hw.as_ref(),
         ) else {
             return Ok(None);
         };
@@ -111,11 +123,21 @@ impl HwPipelines {
             intersect: create_compute_pipeline_with_layout(device, layout, intersect)?,
             shadow: create_compute_pipeline_with_layout(device, layout, shadow)?,
             restir_temporal: create_compute_pipeline_with_layout(device, layout, restir_temporal)?,
+            restir_gi_resolve: create_compute_pipeline_with_layout(
+                device,
+                layout,
+                restir_gi_resolve,
+            )?,
         }))
     }
 
     unsafe fn destroy(&mut self, device: &Device) {
-        for p in [self.intersect, self.shadow, self.restir_temporal] {
+        for p in [
+            self.intersect,
+            self.shadow,
+            self.restir_temporal,
+            self.restir_gi_resolve,
+        ] {
             device.destroy_pipeline(p, None);
         }
     }
@@ -140,6 +162,21 @@ impl Pipelines {
                 &set.restir_temporal,
             )?,
             restir_spatial: create_compute_pipeline_with_layout(device, layout, &set.restir_spatial)?,
+            restir_gi_temporal: create_compute_pipeline_with_layout(
+                device,
+                layout,
+                &set.restir_gi_temporal,
+            )?,
+            restir_gi_spatial: create_compute_pipeline_with_layout(
+                device,
+                layout,
+                &set.restir_gi_spatial,
+            )?,
+            restir_gi_resolve: create_compute_pipeline_with_layout(
+                device,
+                layout,
+                &set.restir_gi_resolve,
+            )?,
         })
     }
 
@@ -153,6 +190,9 @@ impl Pipelines {
             self.lut_bake,
             self.restir_temporal,
             self.restir_spatial,
+            self.restir_gi_temporal,
+            self.restir_gi_spatial,
+            self.restir_gi_resolve,
         ] {
             device.destroy_pipeline(p, None);
         }
@@ -233,6 +273,15 @@ struct RestirResources {
     gbuf_geom: [Image; 2], // set 1 binding 11 (temporal ping-pong)
     aov_albedo: Image,     // set 1 binding 12
     aov_normal: Image,     // set 1 binding 16
+    // ReSTIR GI (§Phase 5): set 2 bindings 3/4 reservoirs + set 1 bindings
+    // 20-24 per-frame sample side channels.
+    gi_prev: Buffer,       // set 2 binding 3: spatial output / next history
+    gi_tmp: Buffer,        // set 2 binding 4: temporal -> spatial handoff
+    gi_beta1: Buffer,      // set 1 binding 20
+    gi_radiance: Buffer,   // set 1 binding 21
+    gi_vertex: Buffer,     // set 1 binding 22
+    gi_prim_hit: Buffer,   // set 1 binding 23
+    gi_prim_dir: Buffer,   // set 1 binding 24
 }
 
 impl RestirResources {
@@ -294,6 +343,10 @@ impl RestirResources {
             Ok(())
         })?;
 
+        // GI reservoir stride is 48 B (gi_reservoir.slang GiReservoirPacked);
+        // the five side channels are one float4 (16 B) per pixel.
+        let gi_res = |bytes: u64| Buffer::new(ctx, (bytes * pixel_count).max(bytes), storage, device_local);
+
         Ok(Self {
             r_prev: Buffer::new(ctx, (32 * pixel_count).max(32), storage, device_local)?,
             r_tmp: Buffer::new(ctx, (32 * pixel_count).max(32), storage, device_local)?,
@@ -302,6 +355,13 @@ impl RestirResources {
             gbuf_geom,
             aov_albedo,
             aov_normal,
+            gi_prev: gi_res(48)?,
+            gi_tmp: gi_res(48)?,
+            gi_beta1: gi_res(16)?,
+            gi_radiance: gi_res(16)?,
+            gi_vertex: gi_res(16)?,
+            gi_prim_hit: gi_res(16)?,
+            gi_prim_dir: gi_res(16)?,
         })
     }
 
@@ -317,6 +377,17 @@ impl RestirResources {
         }
         self.aov_albedo.destroy(device);
         self.aov_normal.destroy(device);
+        for b in [
+            &mut self.gi_prev,
+            &mut self.gi_tmp,
+            &mut self.gi_beta1,
+            &mut self.gi_radiance,
+            &mut self.gi_vertex,
+            &mut self.gi_prim_hit,
+            &mut self.gi_prim_dir,
+        ] {
+            b.destroy(device);
+        }
     }
 }
 
@@ -356,9 +427,13 @@ fn embedded_shader_set() -> PtShaderSet {
         lut_bake: LUT_BAKE_SPV.to_vec(),
         restir_temporal: RESTIR_TEMPORAL_SPV.to_vec(),
         restir_spatial: RESTIR_SPATIAL_SPV.to_vec(),
+        restir_gi_temporal: RESTIR_GI_TEMPORAL_SPV.to_vec(),
+        restir_gi_spatial: RESTIR_GI_SPATIAL_SPV.to_vec(),
+        restir_gi_resolve: RESTIR_GI_RESOLVE_SPV.to_vec(),
         intersect_hw: Some(INTERSECT_HW_SPV.to_vec()),
         shadow_hw: Some(SHADOW_HW_SPV.to_vec()),
         restir_temporal_hw: Some(RESTIR_TEMPORAL_HW_SPV.to_vec()),
+        restir_gi_resolve_hw: Some(RESTIR_GI_RESOLVE_HW_SPV.to_vec()),
     }
 }
 
@@ -375,12 +450,20 @@ fn reflect_wavefront(set: &PtShaderSet, with_hw: bool) -> Result<Vec<ReflectedBi
         &set.lut_bake,
         &set.restir_temporal,
         &set.restir_spatial,
+        &set.restir_gi_temporal,
+        &set.restir_gi_spatial,
+        &set.restir_gi_resolve,
     ];
     if with_hw {
         kernels.extend(
-            [&set.intersect_hw, &set.shadow_hw, &set.restir_temporal_hw]
-                .iter()
-                .filter_map(|spv| spv.as_ref()),
+            [
+                &set.intersect_hw,
+                &set.shadow_hw,
+                &set.restir_temporal_hw,
+                &set.restir_gi_resolve_hw,
+            ]
+            .iter()
+            .filter_map(|spv| spv.as_ref()),
         );
     }
     let kernels = kernels
@@ -552,6 +635,13 @@ impl Wavefront {
         let headers = whole(&b.headers);
         let media = whole(&b.media);
 
+        // ReSTIR GI set-1 side channels (bindings 20-24)
+        let gi_beta1 = whole(&self.restir.gi_beta1);
+        let gi_radiance = whole(&self.restir.gi_radiance);
+        let gi_vertex = whole(&self.restir.gi_vertex);
+        let gi_prim_hit = whole(&self.restir.gi_prim_hit);
+        let gi_prim_dir = whole(&self.restir.gi_prim_dir);
+
         let general = vk::ImageLayout::GENERAL;
         let e_ggx_sampled = [image_info(self.lut_sampler, self.lut_e_ggx.view, general)];
         let dielec_sampled = [image_info(self.lut_sampler, self.lut_dielec.view, general)];
@@ -590,6 +680,11 @@ impl Wavefront {
             image_write(self.set1, 16, storage_img, &aov_normal),
             image_write(self.set1, 17, storage_img, &e_ggx_storage),
             image_write(self.set1, 18, storage_img, &dielec_storage),
+            buffer_write(self.set1, 20, ty, &gi_beta1),
+            buffer_write(self.set1, 21, ty, &gi_radiance),
+            buffer_write(self.set1, 22, ty, &gi_vertex),
+            buffer_write(self.set1, 23, ty, &gi_prim_hit),
+            buffer_write(self.set1, 24, ty, &gi_prim_dir),
         ];
         device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);
 
@@ -609,15 +704,19 @@ impl Wavefront {
             device.update_descriptor_sets(&[write], &[] as &[vk::CopyDescriptorSet]);
         }
 
-        // set 2: shared reservoirs + this slot's prev-camera UBO
+        // set 2: shared reservoirs (DI + GI) + this slot's prev-camera UBO
         let r_prev = whole(&self.restir.r_prev);
         let r_tmp = whole(&self.restir.r_tmp);
+        let gi_prev = whole(&self.restir.gi_prev);
+        let gi_tmp = whole(&self.restir.gi_tmp);
         for (set, ubo) in self.set2.iter().zip(&self.restir.camera_ubos) {
             let cam = [buffer_info(ubo.buffer, 0, ubo.size)];
             let writes = [
                 buffer_write(*set, 0, ty, &r_prev),
                 buffer_write(*set, 1, ty, &r_tmp),
                 buffer_write(*set, 2, vk::DescriptorType::UNIFORM_BUFFER, &cam),
+                buffer_write(*set, 3, ty, &gi_prev),
+                buffer_write(*set, 4, ty, &gi_tmp),
             ];
             device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);
         }
@@ -673,6 +772,7 @@ impl Wavefront {
         extent: UVec2,
         frame_index: usize,
         restir_enabled: bool,
+        restir_gi: bool,
         restir_unbiased: bool,
         history_valid: bool,
         max_bounces: u32,
@@ -688,6 +788,8 @@ impl Wavefront {
         let intersect_pipeline = hw.map_or(self.pipelines.intersect, |p| p.intersect);
         let shadow_pipeline = hw.map_or(self.pipelines.shadow, |p| p.shadow);
         let restir_temporal_pipeline = hw.map_or(self.pipelines.restir_temporal, |p| p.restir_temporal);
+        let restir_gi_resolve_pipeline =
+            hw.map_or(self.pipelines.restir_gi_resolve, |p| p.restir_gi_resolve);
         let compute = vk::PipelineStageFlags::COMPUTE_SHADER;
         let transfer = vk::PipelineStageFlags::TRANSFER;
         let indirect = vk::PipelineStageFlags::DRAW_INDIRECT;
@@ -731,9 +833,23 @@ impl Wavefront {
             &[],
         );
 
+        // HISTORY_VALID / UNBIASED apply to whichever reuse estimator runs.
+        let restir_any = restir_enabled || restir_gi;
         let flags = if restir_enabled { FLAG_RESTIR_DI } else { 0 }
-            | if restir_enabled && history_valid { FLAG_HISTORY_VALID } else { 0 }
-            | if restir_enabled && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 };
+            | if restir_gi { FLAG_RESTIR_GI } else { 0 }
+            | if restir_any && history_valid { FLAG_HISTORY_VALID } else { 0 }
+            | if restir_any && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 };
+
+        // raygen reads pt_push.flags (the GI-clear gate) and runs before the
+        // per-bounce push below, so seed the push constant up front.
+        let push0 = [0u32, flags];
+        device.cmd_push_constants(
+            cb,
+            self.pipeline_layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            bytemuck_bytes(&push0),
+        );
 
         if !self.luts_baked {
             device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.lut_bake);
@@ -844,6 +960,48 @@ impl Wavefront {
                 shader_rw | vk::AccessFlags::TRANSFER_WRITE,
             );
             timer.stamp(device, cb, frame_index, StageTag::Shadow(bounce));
+        }
+
+        // ReSTIR GI (§Phase 5): the whole path is now recorded, so resample the
+        // indirect samples and gather them into path_radiance before accumulate.
+        // temporal (initial sample + history) -> spatial (taps) -> resolve
+        // (BSDF eval + visibility). The loop's final post-shadow barrier makes
+        // the path_gi_* / G-buffer writes visible to temporal.
+        if restir_gi {
+            let gx = extent.x.div_ceil(8).max(1);
+            let gy = extent.y.div_ceil(8).max(1);
+            // GI passes read only pt_push.flags (bounce unused)
+            let push = [0u32, flags];
+            device.cmd_push_constants(
+                cb,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck_bytes(&push),
+            );
+
+            device.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines.restir_gi_temporal,
+            );
+            device.cmd_dispatch(cb, gx, gy, 1);
+            barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+            timer.stamp(device, cb, frame_index, StageTag::RestirGiTemporal);
+
+            device.cmd_bind_pipeline(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines.restir_gi_spatial,
+            );
+            device.cmd_dispatch(cb, gx, gy, 1);
+            barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+            timer.stamp(device, cb, frame_index, StageTag::RestirGiSpatial);
+
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, restir_gi_resolve_pipeline);
+            device.cmd_dispatch(cb, gx, gy, 1);
+            barrier(compute, compute, vk::AccessFlags::SHADER_WRITE, shader_rw);
+            timer.stamp(device, cb, frame_index, StageTag::RestirGiResolve);
         }
 
         device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.accumulate);

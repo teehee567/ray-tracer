@@ -40,10 +40,14 @@ pub struct PtShaderSet {
     pub lut_bake: Vec<u8>,
     pub restir_temporal: Vec<u8>,
     pub restir_spatial: Vec<u8>,
+    pub restir_gi_temporal: Vec<u8>,
+    pub restir_gi_spatial: Vec<u8>,
+    pub restir_gi_resolve: Vec<u8>,
     /// Hardware ray-query variants (-DPT_HW_RQ); None degrades to SW-only.
     pub intersect_hw: Option<Vec<u8>>,
     pub shadow_hw: Option<Vec<u8>>,
     pub restir_temporal_hw: Option<Vec<u8>>,
+    pub restir_gi_resolve_hw: Option<Vec<u8>>,
 }
 
 impl PtShaderSet {
@@ -51,6 +55,7 @@ impl PtShaderSet {
         self.intersect_hw.is_some()
             && self.shadow_hw.is_some()
             && self.restir_temporal_hw.is_some()
+            && self.restir_gi_resolve_hw.is_some()
     }
 }
 
@@ -420,6 +425,7 @@ impl PathTracer {
         query_pool: vk::QueryPool,
         mode: PtDispatch,
         restir_enabled: bool,
+        restir_gi: bool,
         restir_unbiased: bool,
         history_valid: bool,
         max_bounces: u32,
@@ -451,6 +457,7 @@ impl PathTracer {
                         render_extent,
                         frame_index,
                         restir_enabled,
+                        restir_gi,
                         restir_unbiased,
                         history_valid,
                         max_bounces,
