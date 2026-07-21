@@ -69,6 +69,10 @@ struct BsdfSample {
     float pdf;       // solid-angle pdf of the full sampling mixture
     uint event;      // EVENT_*
     bool is_delta;   // passthrough / thin-walled transmit: exclude from MIS
+    // LOBE_* the selection CDF picked, or LOBE_NONE if the sample failed
+    // before the pick. Diagnostic only — nothing in the integrator reads it;
+    // it feeds the debug probe and the lobe-index AOV.
+    uint lobe;
 };
 
 // --- Full OpenPBR parameter set (post-texturing), spec defaults -------------
@@ -201,6 +205,9 @@ static const uint LOBE_DIFF = 3;
 static const uint LOBE_FUZZ = 4;
 static const uint LOBE_SSS = 5;    // walk entry (thick) / EON transmission (thin-walled)
 static const uint N_LOBES = 6;
+// Diagnostic-only BsdfSample.lobe values outside the selection CDF.
+static const uint LOBE_NONE = 6;        // sample failed before the lobe pick
+static const uint LOBE_PASSTHROUGH = 7; // geometry_opacity stochastic miss
 
 struct BsdfCtx {
     float3 wo;            // local, wo.z > 0
@@ -479,6 +486,7 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout P
     bs.pdf = 0.0;
     bs.event = EVENT_REFLECT;
     bs.is_delta = false;
+    bs.lobe = LOBE_NONE;
 
     // geometry_opacity: stochastic passthrough, excluded from MIS (§3.13)
     if (s.geometry_opacity < 1.0 && sample_1d(sp, SLOT_BSDF_OPACITY) >= s.geometry_opacity) {
@@ -487,6 +495,7 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout P
         bs.pdf = 1.0;
         bs.event = EVENT_PASSTHROUGH;
         bs.is_delta = true;
+        bs.lobe = LOBE_PASSTHROUGH;
         return bs;
     }
 
@@ -516,6 +525,9 @@ BsdfSample bsdf_sample(OpenPBRSurface s, SurfaceGeom g, float3 wo_world, inout P
             break;
         }
     }
+    // set once here so every return below carries the pick without needing a
+    // per-return assignment (the early returns above keep LOBE_NONE)
+    bs.lobe = lobe;
 
     float3 wi;
     if (lobe == LOBE_FUZZ) {

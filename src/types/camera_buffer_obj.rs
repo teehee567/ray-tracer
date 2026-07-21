@@ -32,6 +32,15 @@ pub struct CameraBufferObject {
     pub clamp_indirect: Af32,
     /// Path-space regularization strength (0 = off).
     pub regularization: Af32,
+    /// Debug AOV selector (`DebugView`; 0 = off). Read by the accumulate and
+    /// megakernel tails only — never affects the accumulator itself.
+    pub debug_view: Au32,
+    /// `DBG_*` bits from `types::debug_probe`: probe enable, furnace, freeze.
+    pub debug_flags: Au32,
+    /// Probe target as `y * W + x` (the slot == pixel invariant, queues.slang);
+    /// `u32::MAX` means no probe.
+    pub debug_pixel: Au32,
+    pub _debug_pad: Au32,
 }
 
 /// viewport size from resolution
@@ -60,6 +69,10 @@ impl Default for CameraBufferObject {
             clamp_direct: Af32(0.),
             clamp_indirect: Af32(0.),
             regularization: Af32(0.),
+            debug_view: Au32(0),
+            debug_flags: Au32(0),
+            debug_pixel: Au32(u32::MAX),
+            _debug_pad: Au32(0),
         };
         let resolution = UVec2::new(1920, 1080);
         let rotation = Vec3::new(0., 210., 0.);

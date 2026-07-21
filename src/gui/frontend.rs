@@ -353,6 +353,11 @@ impl GuiFrontend {
                         self.gui_data.render_width = width;
                         self.gui_data.render_height = height;
                     }
+                    PushGui::DebugProbe(trace) => {
+                        self.gui_data.debug_pixel =
+                            Some((trace.header.pixel_x, trace.header.pixel_y));
+                        self.gui_data.probe_live = Some(trace);
+                    }
                 },
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,

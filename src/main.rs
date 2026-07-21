@@ -9,7 +9,7 @@ use anyhow::Result;
 use scene::Scene;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -42,6 +42,8 @@ struct AppState {
     /// When the next egui pass is due. Rendering runs on its own thread; the
     /// main thread only wakes for input or this deadline.
     next_repaint: Instant,
+    /// Latest cursor position, for viewport pixel picking.
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
 }
 
 struct App {
@@ -105,6 +107,7 @@ impl App {
             _scene_reloader: scene_reloader,
             minimized: false,
             next_repaint: Instant::now(),
+            cursor: None,
         })
     }
 }
@@ -166,6 +169,28 @@ impl ApplicationHandler for App {
                     state.minimized = false;
                     state.render_controller.resize(size.width, size.height);
                     state.render_controller.resume();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                state.cursor = Some(position);
+            }
+            // Viewport pixel picking. Handled here rather than through egui:
+            // egui's screen_rect covers only the left panel, so the viewport
+            // is outside its coordinate space entirely. The present blit is an
+            // unscaled cmd_copy_image at dst_offset.x = panel_width, so the
+            // window -> render mapping is exactly (x - panel_width, y).
+            // Left button is free; camera look uses the secondary button.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(pos) = state.cursor {
+                    let panel = gui::panel_width_pixels(state.window.scale_factor() as f32) as f64;
+                    let x = pos.x - panel;
+                    if x >= 0.0 && pos.y >= 0.0 {
+                        state.render_controller.pick_pixel(x as u32, pos.y as u32);
+                    }
                 }
             }
             WindowEvent::CloseRequested => {

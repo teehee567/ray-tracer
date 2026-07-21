@@ -2,7 +2,7 @@ use anyhow::Result;
 use ash::{Device, vk};
 use log::info;
 
-use crate::types::CameraBufferObject;
+use crate::types::{CameraBufferObject, DebugTrace};
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::descriptors::{
     allocate_descriptor_sets, buffer_info, buffer_write, create_descriptor_pool,
@@ -50,6 +50,11 @@ pub(super) struct SceneBindings<'a> {
     pub texture_sampler: vk::Sampler,
     pub skybox_view: vk::ImageView,
     pub skybox_sampler: vk::Sampler,
+    /// Per-pixel debug probe record (binding 13), one per frame in flight.
+    /// Must be per-frame, not shared: with several frames submitted at once a
+    /// single record would interleave a completing frame's late kernels with
+    /// the next frame's raygen clear, so the host would read a torn trace.
+    pub debug_buffers: &'a [Buffer],
 }
 
 pub(super) unsafe fn create_sets(
@@ -93,10 +98,11 @@ pub(super) unsafe fn create_sets(
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
     )];
 
-    for ((set, framebuffer), uniform_buffer) in sets
+    for (((set, framebuffer), uniform_buffer), debug_buffer) in sets
         .iter()
         .zip(bindings.framebuffer_images)
         .zip(bindings.uniform_buffers)
+        .zip(bindings.debug_buffers)
     {
         let target = [image_info(
             vk::Sampler::null(),
@@ -107,6 +113,11 @@ pub(super) unsafe fn create_sets(
             uniform_buffer.buffer,
             0,
             std::mem::size_of::<CameraBufferObject>() as u64,
+        )];
+        let debug = [buffer_info(
+            debug_buffer.buffer,
+            0,
+            std::mem::size_of::<DebugTrace>() as u64,
         )];
 
         let writes = [
@@ -128,6 +139,7 @@ pub(super) unsafe fn create_sets(
             buffer_write(*set, 10, vk::DescriptorType::STORAGE_BUFFER, &cdf),
             buffer_write(*set, 11, vk::DescriptorType::STORAGE_BUFFER, &env_cdf),
             buffer_write(*set, 12, vk::DescriptorType::STORAGE_BUFFER, &light_tree),
+            buffer_write(*set, 13, vk::DescriptorType::STORAGE_BUFFER, &debug),
         ];
 
         device.update_descriptor_sets(&writes, &[] as &[vk::CopyDescriptorSet]);

@@ -15,6 +15,9 @@ pub use triangle::*;
 mod light;
 pub use light::*;
 
+mod debug_probe;
+pub use debug_probe::*;
+
 #[derive(Clone, Default)]
 pub struct SceneComponents {
     pub camera: CameraBufferObject,

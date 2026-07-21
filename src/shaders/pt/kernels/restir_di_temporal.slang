@@ -23,6 +23,7 @@ import camera;
 import gbuffer;
 import reservoir;
 import restir_surface;
+import debug;
 #ifdef PT_HW_RQ
 import trace_hw;
 #endif
@@ -133,4 +134,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
         reservoir_finalize(r);
     }
     r_tmp[slot] = r;
+
+    // Probe: reservoir after temporal reuse, before the spatial pass. Together
+    // with restir_s_* it shows how much each reuse stage moved M/W/p̂.
+    if (dbg_on(slot)) {
+        debug_trace[0].header.restir_t_m = r.m;
+        debug_trace[0].header.restir_t_w = r.w;
+        debug_trace[0].header.restir_t_phat = r.p_hat_y;
+        debug_trace[0].header.restir_t_ref = r.y.packed;
+    }
 }

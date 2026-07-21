@@ -13,6 +13,22 @@ import sampler;
 import camera;
 import queues;
 import restir_gi_common;
+import debug;
+
+// PtPush.flags bits -> header.config bits. Kept as a helper so the mapping is
+// stated once; mega records config = 0 because its features are compile-time.
+uint dbg_config_from_flags(uint flags) {
+    uint cfg = 0u;
+    if ((flags & PT_FLAG_RESTIR_DI) != 0u) cfg |= DBG_CFG_RESTIR_DI;
+    if ((flags & PT_FLAG_RESTIR_GI) != 0u) cfg |= DBG_CFG_RESTIR_GI;
+    if ((flags & PT_FLAG_RESTIR_UNBIASED) != 0u) cfg |= DBG_CFG_UNBIASED;
+    // LUTS/SSS_WALK are compile defines on the wavefront shade kernel, always
+    // on for this binary; record them so an A/B diff against mega (which has
+    // neither) is explicit. HW_RQ is a host-side pipeline swap raygen can't
+    // see, so it is not recorded here — observe it via nee_visible instead.
+    cfg |= DBG_CFG_LUTS | DBG_CFG_SSS_WALK;
+    return cfg;
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -56,6 +72,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
     path_media[slot] = 0;                       // vacuum
     path_rng[slot] = rng_state;
     ray_queue_a[slot] = slot;
+
+    // Probe: raygen owns the record clear, so a path that terminates early
+    // can't leave a previous frame's later bounces visible. Also stamps the
+    // ray for bounce 0 (shade re-records it, but this covers a b0-miss path
+    // that shade's intersect block also handles — harmless overlap).
+    if (dbg_on(slot))
+        dbg_begin(slot, DEBUG_BACKEND_WAVEFRONT, dbg_config_from_flags(pt_push.flags));
 
     // ReSTIR GI: clear the per-frame sample channels. b0-miss pixels never
     // reach the rebase, so a stale beta1 must not leak into the reservoir.

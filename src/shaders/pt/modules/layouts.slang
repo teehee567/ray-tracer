@@ -93,4 +93,8 @@ struct CameraData {             // matches CameraBufferObject (no arrays => std1
     float clamp_direct;         // direct firefly clamp base, 0 = off
     float clamp_indirect;       // indirect firefly clamp base (frame-scaled), 0 = off
     float regularization;       // path-space regularization strength, 0 = off
+    uint debug_view;            // DBG_VIEW_* (debug.slang), 0 = off
+    uint debug_flags;           // DBG_PROBE / DBG_FURNACE / DBG_FREEZE_FRAME
+    uint debug_pixel;           // probe target, y*W + x; 0xFFFFFFFF = none
+    uint _debug_pad;
 };

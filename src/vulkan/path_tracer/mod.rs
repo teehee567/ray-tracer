@@ -8,7 +8,7 @@ use glam::UVec2;
 use log::info;
 
 use crate::scene::Scene;
-use crate::types::CameraBufferObject;
+use crate::types::{CameraBufferObject, DEBUG_MAX_BOUNCES, DebugTrace};
 use crate::vulkan::constants::{OFFSCREEN_FRAME_COUNT, TILE_SIZE};
 use crate::vulkan::core::buffer::Buffer;
 use crate::vulkan::core::commands::with_single_time;
@@ -26,6 +26,12 @@ use wavefront::Wavefront;
 pub use wavefront::MAX_BOUNCES;
 
 const PATH_TRACER_SPV: &[u8] = include_bytes!("../../shaders/out/pt_mega.spv");
+
+/// set 0 binding of the debug probe record; mirrors debug.slang.
+const DEBUG_TRACE_BINDING: u32 = 13;
+
+// The probe record is indexed by bounce, so its array must cover the bounce cap.
+const _: () = assert!(DEBUG_MAX_BOUNCES == MAX_BOUNCES as usize);
 
 /// The full set of freshly compiled pt kernels, as produced by the shader
 /// hot-reload worker (out/pt_*.spv).
@@ -83,6 +89,9 @@ pub struct PathTracer {
     accel: Option<AccelStructures>,
     // each buffer is written after its frame fence signals
     pub uniform_buffers: Vec<Buffer>,
+    /// Per-pixel debug probe record (set 0 binding 13), one per frame in flight
+    /// so a completing frame's record is never torn by the next frame's writes.
+    pub debug_buffers: Vec<Buffer>,
     pub ssbo: Buffer,
     pub accumulator: Image,
     pub framebuffer_images: Vec<Image>,
@@ -132,6 +141,20 @@ impl PathTracer {
                     ctx,
                     size_of::<CameraBufferObject>() as u64,
                     vk::BufferUsageFlags::UNIFORM_BUFFER,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Host-visible and persistently mapped: each record is ~11.5 KB, written
+        // by at most one thread per dispatch, and read straight out of the
+        // mapping once the frame fence signals — no staging copy, no extra
+        // barrier. One per frame in flight (see debug_buffers doc comment).
+        let debug_buffers = (0..OFFSCREEN_FRAME_COUNT)
+            .map(|_| {
+                Buffer::new_host(
+                    ctx,
+                    size_of::<DebugTrace>() as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -214,6 +237,21 @@ impl PathTracer {
 
         let binding_signature =
             reflect_descriptor_bindings(PATH_TRACER_SPV, vk::ShaderStageFlags::COMPUTE)?;
+        // The set-0 layout is reflected from mega alone and then reused by
+        // every wavefront pipeline, so if Slang ever dead-strips debug_trace
+        // out of mega, those pipelines reference a binding the layout doesn't
+        // have. That surfaces as an opaque validation error at draw time;
+        // catch it here with a message that names the cause.
+        if !binding_signature
+            .iter()
+            .any(|b| b.set == 0 && b.binding == DEBUG_TRACE_BINDING)
+        {
+            anyhow::bail!(
+                "megakernel SPIR-V has no set 0 binding {DEBUG_TRACE_BINDING} (debug_trace) — \
+                 it was optimised out. The probe write must stay reachable behind a runtime \
+                 branch, never an #ifdef; see debug.slang."
+            );
+        }
         let descriptor_set_layout =
             descriptors::create_layout(&ctx.device, &binding_signature, textures.len())?;
         let (pipeline_layout, pipeline) =
@@ -251,6 +289,7 @@ impl PathTracer {
                 texture_sampler,
                 skybox_view: skybox.view,
                 skybox_sampler,
+                debug_buffers: &debug_buffers,
             },
         )?;
 
@@ -264,6 +303,7 @@ impl PathTracer {
             wavefront,
             accel,
             uniform_buffers,
+            debug_buffers,
             ssbo,
             accumulator,
             framebuffer_images,
@@ -521,6 +561,22 @@ impl PathTracer {
         self.accel.is_some() && self.wavefront.has_hw_pipelines()
     }
 
+    /// Read the probe record for a completed frame out of its persistent
+    /// mapping. `frame_index` must be the frame whose fence has signalled — the
+    /// caller owns that ordering, and reading the matching buffer is what keeps
+    /// the record from being torn by a later in-flight frame.
+    ///
+    /// Returns `None` unless the record validates: `magic` at offset 0 and the
+    /// sentinel in the last field of the last bounce must both be intact, which
+    /// together catch both "never written" and "layout drifted".
+    pub unsafe fn read_debug_trace(&self, frame_index: usize) -> Option<DebugTrace> {
+        let bytes = self.debug_buffers[frame_index]
+            .read_bytes(size_of::<DebugTrace>())
+            .ok()?;
+        let trace = std::ptr::read_unaligned(bytes.as_ptr().cast::<DebugTrace>());
+        trace.validate().then_some(trace)
+    }
+
     pub unsafe fn destroy(&mut self, ctx: &VulkanContext) {
         let device = &ctx.device;
         self.wavefront.destroy(device);
@@ -533,6 +589,9 @@ impl PathTracer {
         device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
 
         for buffer in &mut self.uniform_buffers {
+            buffer.destroy(device);
+        }
+        for buffer in &mut self.debug_buffers {
             buffer.destroy(device);
         }
         self.ssbo.destroy(device);

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use crate::app::render_controller::RenderCommand;
 use crate::app::shader_reload::ReloadRequest;
 use crate::gui::components::perf_graph::draw_perf_graph;
-use crate::gui::gui_data::{PushRender, RenderMode, SamplerMode};
+use crate::gui::components::probe_panel::{draw_diff, draw_probe};
+use crate::gui::gui_data::{DebugView, PushRender, RenderMode, SamplerMode};
 use anyhow::Result;
 
 use super::GuiData;
@@ -81,6 +82,9 @@ impl GuiPanels {
                     self.draw_render_mode_controls(ui, gui_data);
 
                     ui.separator();
+                    self.draw_debug_controls(ui, gui_data);
+
+                    ui.separator();
                     self.draw_shader_controls(ui, gui_data);
 
                     ui.separator();
@@ -119,6 +123,94 @@ impl GuiPanels {
             });
 
         egui::CentralPanel::default().show(root_ui, |_| {});
+    }
+
+    fn draw_debug_controls(&self, ui: &mut egui::Ui, gui_data: &mut GuiData) {
+        ui.heading("Debug");
+
+        let current = gui_data.debug_view;
+        egui::ComboBox::from_label("Debug view")
+            .selected_text(current.label())
+            .show_ui(ui, |ui| {
+                for view in DebugView::ALL {
+                    let enabled = view.available_in(gui_data.render_mode);
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if ui
+                            .selectable_label(current == view, view.label())
+                            .clicked()
+                        {
+                            gui_data.debug_view = view;
+                            let _ = self.send(PushRender::SetDebugView(view));
+                        }
+                    });
+                }
+            });
+        if gui_data.debug_view == DebugView::Furnace {
+            ui.label(
+                egui::RichText::new(
+                    "Furnace: env forced to 1, emitters off. A correct BSDF \
+                     converges to exactly 1.0 everywhere.",
+                )
+                .small(),
+            );
+        }
+
+        if ui
+            .checkbox(&mut gui_data.debug_freeze_frame, "Freeze frame counter")
+            .on_hover_text(
+                "Pin cam.frame so both backends reseed identically. Required \
+                 for an exact A/B probe diff — without it the two captures \
+                 draw different random numbers and every field differs.",
+            )
+            .changed()
+        {
+            let _ = self.send(PushRender::SetFreezeFrame(gui_data.debug_freeze_frame));
+        }
+
+        ui.separator();
+        match gui_data.debug_pixel {
+            Some((x, y)) => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Probe: ({x}, {y})"));
+                    if ui.button("Clear").clicked() {
+                        gui_data.debug_pixel = None;
+                        gui_data.probe_live = None;
+                        let _ = self.send(PushRender::SetDebugPixel(None));
+                    }
+                });
+            }
+            None => {
+                ui.label("Probe: click the viewport to pick a pixel");
+            }
+        }
+
+        if let Some(trace) = &gui_data.probe_live {
+            egui::CollapsingHeader::new("Path")
+                .default_open(true)
+                .show(ui, |ui| draw_probe(ui, trace));
+
+            ui.horizontal(|ui| {
+                if ui.button("Capture A").clicked() {
+                    gui_data.probe_a = Some(trace.clone());
+                }
+                if ui.button("Capture B").clicked() {
+                    gui_data.probe_b = Some(trace.clone());
+                }
+                if ui.button("Clear A/B").clicked() {
+                    gui_data.probe_a = None;
+                    gui_data.probe_b = None;
+                }
+            });
+        }
+
+        if let (Some(a), Some(b)) = (&gui_data.probe_a, &gui_data.probe_b) {
+            egui::CollapsingHeader::new("Diff A vs B")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.checkbox(&mut gui_data.probe_diff_show_all, "Show matching fields");
+                    draw_diff(ui, a, b, gui_data.probe_diff_show_all);
+                });
+        }
     }
 
     pub fn send(&self, req: PushRender) -> Result<()> {

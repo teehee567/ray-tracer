@@ -58,6 +58,14 @@ impl RenderController {
         let _ = self.command_tx.try_send(RenderCommand::SetMinimized(false));
     }
 
+    /// Arm the per-pixel debug probe at a render-pixel coordinate. Bounds are
+    /// checked on the render thread, which owns the render extent.
+    pub fn pick_pixel(&self, x: u32, y: u32) {
+        let _ = self.command_tx.try_send(RenderCommand::BackendCommand(
+            PushRender::SetDebugPixel(Some((x, y))),
+        ));
+    }
+
     pub fn resize(&self, width: u32, height: u32) {
         let _ = self
             .command_tx
@@ -267,6 +275,13 @@ fn render_loop(
                 compositor_ms: perf.compositor_ms,
                 wavefront: renderer.wavefront_breakdown(),
             });
+            // The fence for this frame has signalled, so the host-coherent
+            // probe buffer is settled and safe to read straight out of its
+            // mapping. Dropped silently if the GUI channel is full — the probe
+            // rewrites every frame, so the next one is never far behind.
+            if let Some(trace) = unsafe { renderer.take_debug_trace(index) } {
+                let _ = gui_data_tx.try_send(PushGui::DebugProbe(Box::new(trace)));
+            }
         }
 
         let present_ready = match unsafe { renderer.present_ready() } {

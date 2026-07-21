@@ -11,7 +11,9 @@ use winit::window::Window;
 use crate::fps_counter::FPSCounter;
 use crate::gui::{self, PushGui, PushRender, RenderMode, SamplerMode};
 use crate::scene::Scene;
-use crate::types::{AUVec2, AVec2, Af32, Au32, viewport_uv};
+use crate::types::{
+    AUVec2, AVec2, Af32, Au32, DBG_FREEZE_FRAME, DBG_FURNACE, DBG_PROBE, DebugTrace, viewport_uv,
+};
 use crate::vulkan::heatmap_renderer::HeatmapRenderer;
 use crate::vulkan::utils::denoise_save::{DenoiseInputs, save_frame_denoised};
 use crate::vulkan::utils::save_frame::SaveImage;
@@ -72,6 +74,12 @@ pub struct VulkanRenderer {
     /// Path-sampling sequence (PCG / Sobol–Burley / + blue noise), handed to
     /// the shaders through the camera UBO.
     sampler_mode: SamplerMode,
+    /// Debug AOV selector; 0 = normal beauty output.
+    debug_view: u32,
+    /// `DBG_*` bits (probe enable / furnace / freeze frame).
+    debug_flags: u32,
+    /// Probe target as `y * W + x`, already clamped to the render extent.
+    debug_pixel: Option<u32>,
     /// Last camera pose handed to the GPU — the ReSTIR reprojection source.
     prev_camera: Option<(Vec3, Mat4)>,
     heatmap_band: (u32, u32),
@@ -144,6 +152,9 @@ impl VulkanRenderer {
             // default to hardware traversal wherever it exists
             hw_ray_query: true,
             sampler_mode: SamplerMode::default(),
+            debug_view: 0,
+            debug_flags: 0,
+            debug_pixel: None,
             prev_camera: None,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
@@ -395,7 +406,10 @@ impl VulkanRenderer {
             self.sync.frame_fences[frame_index],
         )?;
 
-        if path_trace {
+        // DBG_FREEZE_FRAME pins cam.frame so both backends reseed identically
+        // (raygen.slang and mega.slang both key off seed_rng(slot, cam.frame)),
+        // which is what makes an A/B probe diff exact rather than statistical.
+        if path_trace && self.debug_flags & DBG_FREEZE_FRAME == 0 {
             self.frame += 1;
         }
 
@@ -417,7 +431,16 @@ impl VulkanRenderer {
         for command in commands {
             match command {
                 PushRender::SetHeatmapBand { low, high } => self.heatmap_band = (*low, *high),
-                PushRender::SetRenderMode(mode) => self.render_mode = *mode,
+                PushRender::SetRenderMode(mode) => {
+                    if *mode != self.render_mode {
+                        self.render_mode = *mode;
+                        // wavefront and megakernel are different estimators
+                        // (mega lacks PT_LUTS/PT_RESTIR/PT_SSS_WALK and always
+                        // traverses in software) — blending them into one
+                        // accumulator makes the image depend on switch count
+                        self.reset_accumulator();
+                    }
+                }
                 PushRender::SetRestirDi(enabled) => {
                     self.restir_di = *enabled;
                     // restart accumulation: the two estimators may not match
@@ -462,6 +485,41 @@ impl VulkanRenderer {
                         // the sequences converge to the same image but must
                         // not be blended mid-accumulation
                         self.reset_accumulator();
+                    }
+                }
+                PushRender::SetDebugPixel(pixel) => {
+                    // clamp here rather than in the GUI: the render thread owns
+                    // the render extent, which can differ from the window size
+                    self.debug_pixel = pixel.and_then(|(x, y)| {
+                        let size = self.path_tracer.render_size();
+                        (x < size.x && y < size.y).then(|| y * size.x + x)
+                    });
+                    if self.debug_pixel.is_some() {
+                        self.debug_flags |= DBG_PROBE;
+                    } else {
+                        self.debug_flags &= !DBG_PROBE;
+                    }
+                }
+                PushRender::SetDebugView(view) => {
+                    let was_furnace = self.debug_flags & DBG_FURNACE != 0;
+                    let now_furnace = view.changes_integrand();
+                    self.debug_view = view.as_u32();
+                    if now_furnace {
+                        self.debug_flags |= DBG_FURNACE;
+                    } else {
+                        self.debug_flags &= !DBG_FURNACE;
+                    }
+                    // the furnace forces the environment to 1 and drops
+                    // emitters — a different integrand, not a different display
+                    if was_furnace != now_furnace {
+                        self.reset_accumulator();
+                    }
+                }
+                PushRender::SetFreezeFrame(enabled) => {
+                    if *enabled {
+                        self.debug_flags |= DBG_FREEZE_FRAME;
+                    } else {
+                        self.debug_flags &= !DBG_FREEZE_FRAME;
                     }
                 }
                 PushRender::SaveFrame { path, denoise } => {
@@ -628,6 +686,18 @@ impl VulkanRenderer {
         )
     }
 
+    /// Probe record for the frame that just completed, or None when the probe
+    /// is disarmed or the record failed its magic/sentinel check.
+    ///
+    /// Only call once the frame's fence has signalled — the buffer is host
+    /// coherent with no synchronisation of its own.
+    pub unsafe fn take_debug_trace(&self, frame_index: usize) -> Option<DebugTrace> {
+        if self.debug_flags & DBG_PROBE == 0 {
+            return None;
+        }
+        self.path_tracer.read_debug_trace(frame_index)
+    }
+
     unsafe fn update_uniform_buffer(&mut self, frame_index: usize) -> Result<()> {
         let mut ubo = self.scene.get_camera_controls();
         let render_extent = self.path_tracer.render_size();
@@ -640,6 +710,9 @@ impl VulkanRenderer {
         ubo.clamp_direct = Af32(0.0);
         ubo.clamp_indirect = Af32(0.0);
         ubo.regularization = Af32(0.0);
+        ubo.debug_view = Au32(self.debug_view);
+        ubo.debug_flags = Au32(self.debug_flags);
+        ubo.debug_pixel = Au32(self.debug_pixel.unwrap_or(u32::MAX));
 
         // ReSTIR reprojection source: last frame's pose (current on frame 0)
         let current = (ubo.location.0, ubo.rotation.0);

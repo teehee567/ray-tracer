@@ -18,6 +18,7 @@ import queues;
 import gbuffer;
 import reservoir;
 import restir_surface;
+import debug;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -101,4 +102,14 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     r_prev[slot] = r;
+
+    // Probe: the final (post-spatial) reservoir this pixel hands to shade.
+    // Comparing restir_s_phat against shade's own bsdf_eval at the same wi
+    // localizes the restir_p_hat proxy vs full-BSDF divergence (cause E).
+    if (dbg_on(slot)) {
+        debug_trace[0].header.restir_s_m = r.m;
+        debug_trace[0].header.restir_s_w = r.w;
+        debug_trace[0].header.restir_s_phat = r.p_hat_y;
+        debug_trace[0].header.restir_s_ref = r.y.packed;
+    }
 }

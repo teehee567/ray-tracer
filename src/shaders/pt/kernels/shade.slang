@@ -24,6 +24,7 @@ import openpbr;
 import medium;
 import sss;
 import gbuffer;
+import debug;
 #ifdef PT_RESTIR
 import reservoir;
 import restir_gi_common;
@@ -125,6 +126,25 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint tri_idx = asuint(hit_raw.w);
     bool missed = tri_idx == INVALID_INDEX;
 
+    // Probe. shade sees the whole bounce — ray, hit, surface, lighting and
+    // continuation — so it records the intersect fields too rather than making
+    // intersect.slang carry a second copy of the guard.
+    bool dbg = dbg_on(slot);
+    if (dbg) {
+        dbg_reached(bounce);
+        debug_trace[0].bounces[bounce].ray_origin = ro;
+        debug_trace[0].bounces[bounce].ray_dir = rd;
+        debug_trace[0].bounces[bounce].hit_t = t_hit;
+        debug_trace[0].bounces[bounce].tri_index = tri_idx;
+        debug_trace[0].bounces[bounce].bary = bary;
+        debug_trace[0].bounces[bounce].media = media;
+        debug_trace[0].bounces[bounce].beta_in = beta;
+        debug_trace[0].bounces[bounce].beta_out = beta;
+        debug_trace[0].bounces[bounce].prev_pdf = prev_pdf;
+        dbg_mark(bounce, DBG_STAGE_INTERSECT);
+        debug_trace[0].header.queue_count[bounce] = queue_headers[QUEUE_A + parity].count;
+    }
+
     // ReSTIR GI recording state (§Phase 5). gb.xyz = beta1 (the stashed b0
     // throughput), gb.w = b0 pdf; gi_active means this pixel's b0 chose a
     // reconnectable lobe, so bounce>=1 contributions split into direct (refold
@@ -151,8 +171,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
 
     // --- 0. interior medium --------------------------------------------------
     if (media_inside(media)) {
-        if (medium_step(slot, nxt_parity, ro, rd, beta, media, missed ? INF : t_hit, sp))
+        if (dbg)
+            dbg_mark(bounce, DBG_STAGE_MEDIUM);
+        if (medium_step(slot, nxt_parity, ro, rd, beta, media, missed ? INF : t_hit, sp)) {
+            if (dbg)
+                debug_trace[0].bounces[bounce].beta_out = beta;
             return; // volume event consumed the bounce
+        }
         if (!missed) {
             Material interior = materials[media_mat(media)];
             OpenPBRSurface ms = openpbr_from_legacy(interior, interior.base_color.rgb,
@@ -181,12 +206,22 @@ void main(uint3 tid: SV_DispatchThreadID) {
         // emitter-hit weighting. prev_pdf == 0 (camera/delta/volume
         // sentinel) keeps full weight.
         float mis_w = 1.0;
+        float e_pdf = 0.0;
         if (prev_pdf > 0.0) {
-            float e_pdf = env_light_pdf(rd);
+            e_pdf = env_light_pdf(rd);
             if (e_pdf > 0.0)
                 mis_w = power_heuristic(prev_pdf, e_pdf);
         }
-        float3 env_c = mis_w * beta * skybox.SampleLevel(rd, 0).rgb;
+        // furnace: env forced to 1 (see mega.slang) so a correct BSDF
+        // integrates to exactly 1.0 and any energy error is a flat offset
+        float3 env_r = dbg_furnace() ? float3(1, 1, 1) : skybox.SampleLevel(rd, 0).rgb;
+        float3 env_c = mis_w * beta * env_r;
+        if (dbg) {
+            debug_trace[0].bounces[bounce].emitted = env_r;
+            debug_trace[0].bounces[bounce].emit_mis_w = mis_w;
+            debug_trace[0].bounces[bounce].emit_light_pdf = e_pdf;
+            dbg_mark(bounce, DBG_STAGE_SHADE_MISS);
+        }
 #ifdef PT_RESTIR
         if (gi_active && bounce == 1u) {
             // env seen through the b0 BSDF = direct light at x_v (BSDF arm,
@@ -225,6 +260,28 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float3 wo = -rd;
     float3 ffnormal = dot(g.n, rd) <= 0.0 ? g.n : -g.n;
 
+    if (dbg) {
+        debug_trace[0].bounces[bounce].hit_pos = g.p;
+        debug_trace[0].bounces[bounce].mat_id = triangles[tri_idx].material_idx;
+        debug_trace[0].bounces[bounce].normal_shade = g.n;
+        debug_trace[0].bounces[bounce].normal_ff = ffnormal;
+        debug_trace[0].bounces[bounce].backface = g.backface ? 1u : 0u;
+        // resolved OpenPBR params — the adapter output, not the raw legacy
+        // Disney material buffer these were derived from
+        debug_trace[0].bounces[bounce].base_color = s.base_color;
+        debug_trace[0].bounces[bounce].base_metalness = s.base_metalness;
+        debug_trace[0].bounces[bounce].spec_color = s.specular_color;
+        debug_trace[0].bounces[bounce].spec_roughness = s.specular_roughness;
+        debug_trace[0].bounces[bounce].spec_ior = s.specular_ior;
+        debug_trace[0].bounces[bounce].transmission_weight = s.transmission_weight;
+        debug_trace[0].bounces[bounce].subsurface_weight = s.subsurface_weight;
+        debug_trace[0].bounces[bounce].coat_weight = s.coat_weight;
+        debug_trace[0].bounces[bounce].fuzz_weight = s.fuzz_weight;
+        debug_trace[0].bounces[bounce].geometry_opacity = s.geometry_opacity;
+        debug_trace[0].bounces[bounce].thin_walled = s.thin_walled ? 1u : 0u;
+        dbg_mark(bounce, DBG_STAGE_SHADE_SURFACE);
+    }
+
 #ifdef PT_RESTIR
     // ReSTIR GI sample point: the b1 hit is x_s. Recorded before any absorb/RR
     // exit so an absorbed-at-b1 path still yields a valid zero-radiance sample.
@@ -257,6 +314,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
         float w_walk;
         bool exits = sss_boundary_sample(s, g, wo, sp, wi_walk, w_walk);
         beta *= w_walk;
+        if (dbg) {
+            dbg_mark(bounce, DBG_STAGE_SSS_WALK);
+            debug_trace[0].bounces[bounce].beta_out = beta;
+        }
         uint walk = media_walk(media);
         bool dead = all(beta <= 0.0)
                  || (!exits && walk >= SSS_MAX_WALK_DEPTH); // cap: kill (documented energy loss)
@@ -291,16 +352,25 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     // --- 3. emitter hit, MIS-weighted against NEE -----------------------------
-    float3 emitted = emitted_radiance(s, g, wo);
+    // furnace drops emitters so only the BSDF is under test (see mega.slang)
+    float3 emitted = dbg_furnace() ? float3(0, 0, 0) : emitted_radiance(s, g, wo);
     if (any(emitted > 0.0)) {
         float mis_w = 1.0;
+        float l_pdf = 0.0;
         if (prev_pdf > 0.0) {
             // ro is the previous vertex (EPS-offset), where NEE competed
-            float l_pdf = light_pdf_for_hit(tri_idx, t_hit, rd, ro);
+            l_pdf = light_pdf_for_hit(tri_idx, t_hit, rd, ro);
             if (l_pdf > 0.0)
                 mis_w = power_heuristic(prev_pdf, l_pdf);
         }
         float3 emit_c = mis_w * beta * emitted;
+        if (dbg) {
+            debug_trace[0].bounces[bounce].emitted = emitted;
+            debug_trace[0].bounces[bounce].emit_mis_w = mis_w;
+            // l_pdf > 0 on a triangle sample_lights would reject (zero textured
+            // emission) is the MIS asymmetry between the sample and pdf sides
+            debug_trace[0].bounces[bounce].emit_light_pdf = l_pdf;
+        }
 #ifdef PT_RESTIR
         if (gi_active && bounce == 1u)
             // emission at x_s is direct light at x_v (BSDF arm); refold beta1.
@@ -345,6 +415,18 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 mis_w = power_heuristic(env_light_pdf(wi_r), bsdf_pdf);
             }
             float3 c = beta * f * contribution * r.w * mis_w;
+            if (dbg) {
+                debug_trace[0].bounces[bounce].nee_dir = wi_r;
+                debug_trace[0].bounces[bounce].nee_dist = dist_r;
+                debug_trace[0].bounces[bounce].nee_f = f;
+                debug_trace[0].bounces[bounce].nee_bsdf_pdf = bsdf_pdf;
+                debug_trace[0].bounces[bounce].nee_mis_w = mis_w;
+                debug_trace[0].bounces[bounce].nee_light_ref = r.y.packed;
+                debug_trace[0].bounces[bounce].nee_kind = kind;
+                debug_trace[0].bounces[bounce].nee_contribution = c;
+                dbg_mark(bounce, DBG_STAGE_NEE);
+                dbg_mark(bounce, DBG_STAGE_RESTIR_DI);
+            }
             if (any(c > 0.0)) {
                 float side = dot(ffnormal, wi_r) >= 0.0 ? 1.0 : -1.0;
                 ShadowRay sr;
@@ -359,31 +441,57 @@ void main(uint3 tid: SV_DispatchThreadID) {
         }
     }
 #endif
-    if (!restir_here) {
+    if (!restir_here && !dbg_furnace()) {
         LightSample ls;
         if (sample_lights(g.p, sp, ls) && ls.pdf > 0.0) {
             float bsdf_pdf;
             float3 f = bsdf_eval(s, g, wo, ls.dir, bsdf_pdf);
+            if (dbg) {
+                debug_trace[0].bounces[bounce].nee_dir = ls.dir;
+                debug_trace[0].bounces[bounce].nee_dist = ls.dist;
+                debug_trace[0].bounces[bounce].nee_radiance = ls.radiance;
+                debug_trace[0].bounces[bounce].nee_pdf = ls.pdf;
+                debug_trace[0].bounces[bounce].nee_f = f;
+                debug_trace[0].bounces[bounce].nee_bsdf_pdf = bsdf_pdf;
+                debug_trace[0].bounces[bounce].nee_is_delta = ls.is_delta ? 1u : 0u;
+                dbg_mark(bounce, DBG_STAGE_NEE);
+            }
             if (any(f > 0.0)) {
                 float mis_w = ls.is_delta ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
                 float side = dot(ffnormal, ls.dir) >= 0.0 ? 1.0 : -1.0;
+                float3 contrib = beta * f * ls.radiance * mis_w / ls.pdf;
                 ShadowRay sr;
                 sr.origin = g.p + side * ffnormal * EPS;
                 sr.t_max = ls.dist - 2.0 * EPS;
                 sr.dir = ls.dir;
                 sr.pixel = slot;
-                sr.contribution = beta * f * ls.radiance * mis_w / ls.pdf;
+                sr.contribution = contrib;
                 // GI-active b >= 1 NEE is direct light at x_s -> route to L_o.
                 // (gi_active is only ever true for bounce >= 1.)
                 sr.gi_route = gi_active ? 1.0 : 0.0;
                 shadow_push(sr);
+                if (dbg) {
+                    debug_trace[0].bounces[bounce].nee_mis_w = mis_w;
+                    debug_trace[0].bounces[bounce].nee_contribution = contrib;
+                }
             }
         }
     }
 
     // --- 5. BSDF continuation ---------------------------------------------------
     BsdfSample bs = bsdf_sample(s, g, wo, sp);
+    if (dbg) {
+        debug_trace[0].bounces[bounce].bsdf_wi = bs.wi;
+        debug_trace[0].bounces[bounce].bsdf_f = bs.f;
+        debug_trace[0].bounces[bounce].bsdf_pdf = bs.pdf;
+        debug_trace[0].bounces[bounce].lobe = bs.lobe;
+        debug_trace[0].bounces[bounce].event = bs.event;
+        debug_trace[0].bounces[bounce].is_delta = bs.is_delta ? 1u : 0u;
+        dbg_mark(bounce, DBG_STAGE_BSDF);
+    }
     if (bs.pdf <= 0.0 || all(bs.f <= 0.0)) {
+        if (dbg)
+            dbg_mark(bounce, DBG_STAGE_ABSORBED);
         path_rng[slot] = sp.pcg;
         return; // absorbed
     }
@@ -420,12 +528,19 @@ void main(uint3 tid: SV_DispatchThreadID) {
         if (gi_active) rr_beta = beta * gb.xyz;
 #endif
         float p = clamp(max(rr_beta.r, max(rr_beta.g, rr_beta.b)), 0.05, 0.95);
+        if (dbg)
+            debug_trace[0].bounces[bounce].rr_p = p;
         if (sample_1d(sp, SLOT_RR) > p) {
+            if (dbg)
+                dbg_mark(bounce, DBG_STAGE_RR_KILL);
             path_rng[slot] = sp.pcg;
             return;
         }
         beta /= p;
     }
+
+    if (dbg)
+        debug_trace[0].bounces[bounce].beta_out = beta;
 
     // --- 7. continuation state + push to the next queue ---------------------------
     if (bs.event == EVENT_TRANSMIT_MEDIUM && !s.thin_walled) {
