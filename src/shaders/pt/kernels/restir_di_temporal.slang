@@ -36,18 +36,18 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (tid.x >= cam.resolution.x || tid.y >= cam.resolution.y)
         return;
     uint slot = tid.y * cam.resolution.x + tid.x;
-    uint frame_parity = cam.frame & 1;
+    uint frame_parity = (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
 
     PrimarySurface ps = load_primary_surface(slot);
     if (!ps.valid) {
-        gbuffer_write_miss(tid.xy, cam.frame);
+        gbuffer_write_miss(tid.xy, frame_parity);
         r_tmp[slot] = reservoir_empty();
         return;
     }
-    gbuffer_write(tid.xy, cam.frame, ps.pos, ps.t, ps.n, ps.rough, ps.albedo, ps.mat_id);
+    gbuffer_write(tid.xy, frame_parity, ps.pos, ps.t, ps.n, ps.rough, ps.albedo, ps.mat_id);
 
     // decorrelated from the path stream ("RSTR" salt)
-    uint rng_state = seed_rng(slot, cam.frame ^ 0x52535452u);
+    uint rng_state = seed_rng(slot, cam.sample_index ^ 0x52535452u);
 
     bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
 
@@ -90,7 +90,14 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if ((pt_push.flags & PT_FLAG_HISTORY_VALID) != 0u) {
         float2 prev_px;
         if (reproject_pixel(ps.pos, restir_cam.prev_origin.xyz, restir_cam.prev_rotation, prev_px)) {
-            uint2 pp = uint2(prev_px);
+            // reproject_pixel returns the continuous raster coordinate. The
+            // camera ray used +/-0.5 px jitter, so truncation systematically
+            // picked the upper/left neighbor for negative jitter.
+            int2 pp_i = int2(floor(prev_px + 0.5));
+            pp_i = clamp(pp_i, int2(0, 0),
+                         int2(int(cam.resolution.x), int(cam.resolution.y))
+                             - int2(1, 1));
+            uint2 pp = uint2(pp_i);
             // The previous G-buffer depth is measured along the previous
             // camera ray, so compare against the current point's distance
             // from that previous camera instead of the current-frame hit t.
@@ -99,8 +106,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
             float4 prev_geom = gbuf_geom_read(1 - frame_parity, pp);
             if (gbuffer_similar(cur_geom, prev_geom)) {
                 Reservoir prev_r = r_prev[pp.y * cam.resolution.x + pp.x];
-                if (prev_r.m > RESTIR_M_CLAMP) // bound history influence
+                if (prev_r.m > RESTIR_M_CLAMP) { // bound history influence
+                    prev_r.w_sum *= RESTIR_M_CLAMP / prev_r.m;
                     prev_r.m = RESTIR_M_CLAMP;
+                }
 
                 float p_hat_here = 0.0;
                 float3 wi, contribution;
@@ -108,10 +117,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 if (light_ref_contribution(prev_r.y, ps.pos, wi, dist, contribution))
                     p_hat_here = restir_p_hat(ps.n, ps.wo, ps.albedo, ps.rough, ps.metal,
                                               wi, contribution);
-                reservoir_merge(r, prev_r, p_hat_here, rng_state);
+                bool merged = reservoir_merge(r, prev_r, p_hat_here, rng_state);
 
-                // p_hat_here > 0 is exactly when the history folded its M into r.m.
-                if (p_hat_here > 0.0) {
+                if (merged) {
                     history_merged = true;
                     history_m = prev_r.m; // clamped value, as merged
                     history_n = oct_decode(prev_geom.xy);
@@ -123,9 +131,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (unbiased) {
         // Alg. 6 / GRIS denominator. The canonical reservoir always supports
         // r.y (r.p_hat_y > 0 for a valid winner). The history supports it only
-        // if the *previous* surface saw the chosen light — tested with the
-        // previous normal (exact, from the prev G-buffer) at the current point
-        // (a proxy the 10%-depth similarity gate keeps negligibly close).
+        // if the previous surface saw the chosen light.
         float z = canonical_m;
         if (history_merged && light_ref_support(r.y, ps.pos, history_n))
             z += history_m;

@@ -212,8 +212,8 @@ fn main() -> Result<()> {
     let scene_path = env::args()
         .nth(1)
         // .unwrap_or_else(|| "./scenes/Bistro_v5_2/BistroExterior.pyscene".into());
-        .unwrap_or_else(|| "./pbrt-v4-scenes/bistro/bistro_cafe.pbrt".into());
-    // .unwrap_or_else(|| "./scenes/nice/lego_bulldozer.yaml".into());
+        // .unwrap_or_else(|| "./pbrt-v4-scenes/bistro/bistro_cafe.pbrt".into());
+    .unwrap_or_else(|| "./scenes/nice/lego_bulldozer.yaml".into());
     let scene = Scene::from_new(&scene_path)?;
 
     let event_loop = EventLoop::new()?;

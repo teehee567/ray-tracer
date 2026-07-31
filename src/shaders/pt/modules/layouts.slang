@@ -96,5 +96,5 @@ struct CameraData {             // matches CameraBufferObject (no arrays => std1
     uint debug_view;            // DBG_VIEW_* (debug.slang), 0 = off
     uint debug_flags;           // DBG_PROBE / DBG_FURNACE / DBG_FREEZE_FRAME
     uint debug_pixel;           // probe target, y*W + x; 0xFFFFFFFF = none
-    uint _debug_pad;
+    uint sample_index;           // monotonic RNG/Sobol index; camera resets frame only
 };

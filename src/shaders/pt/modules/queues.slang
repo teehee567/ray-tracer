@@ -63,6 +63,7 @@ static const uint PT_FLAG_RESTIR_DI = 1;       // ReSTIR DI replaces NEE at b ==
 static const uint PT_FLAG_HISTORY_VALID = 2;   // prev reservoirs/G-buffer usable
 static const uint PT_FLAG_RESTIR_UNBIASED = 4; // Alg. 6 / GRIS 1/Z reuse (off = biased 1/M)
 static const uint PT_FLAG_RESTIR_GI = 8;       // ReSTIR GI records indirect samples at b == 0
+static const uint PT_FLAG_RESTIR_PARITY = 16;  // current G-buffer ping-pong index
 
 // Append `payload` to queue `qid`, keeping groups_x == ceil(count/GROUP) so
 // the header doubles as the indirect dispatch args. idx % GROUP == 0 fires

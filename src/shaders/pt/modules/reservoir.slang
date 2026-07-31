@@ -34,7 +34,7 @@ static const uint LIGHT_REF_ENV = 3; // bary holds the octahedral direction
 // costs a 21k-entry CDF binary search each — at 32 the candidate loop alone
 // was ~35% of the bistro frame (see PT_STAGE_LOG breakdown).
 static const uint RESTIR_CANDIDATES = 8;
-static const float RESTIR_M_CLAMP = 20.0 * 32.0;
+static const float RESTIR_M_CLAMP = 20.0 * 8.0;
 static const uint RESTIR_SPATIAL_TAPS = 5;
 static const float RESTIR_SPATIAL_RADIUS = 30.0;
 
@@ -93,18 +93,23 @@ void reservoir_update(inout Reservoir r, LightSampleRef y, float w, float p_hat,
 
 // Merge a finalized reservoir; p_hat_here is other.y's target value at THIS
 // pixel. Clamp other.m before calling for the temporal M-clamp.
-void reservoir_merge(inout Reservoir r, Reservoir other, float p_hat_here,
+bool reservoir_merge(inout Reservoir r, Reservoir other, float p_hat_here,
                      inout uint rng_state) {
-    if (other.m <= 0.0 || other.w <= 0.0 || p_hat_here <= 0.0)
-        return;
+    if (other.m <= 0.0 || other.w_sum <= 0.0
+        || other.p_hat_y <= 0.0 || p_hat_here <= 0.0)
+        return false;
 
-    float w = p_hat_here * other.w * other.m;
+    // Preserve the source reservoir's exact accumulated mass. W*M only
+    // reconstructs that mass for a 1/M-finalized reservoir; it is wrong after
+    // an unbiased 1/Z pass.
+    float w = p_hat_here * other.w_sum / other.p_hat_y;
     r.w_sum += w;
     r.m += other.m;
     if (w > 0.0 && rand(rng_state) * r.w_sum <= w) {
         r.y = other.y;
         r.p_hat_y = p_hat_here;
     }
+    return true;
 }
 
 // Finalize with an explicit MIS denominator. Biased reuse (Alg. 4) passes r.m,
@@ -176,19 +181,6 @@ bool light_ref_contribution(LightSampleRef ref, float3 pos,
     return false;
 }
 
-// Binary support of a stored sample at a surface (pos, shading normal n):
-// true iff restir_p_hat would be > 0 there, i.e. the light sits above the
-// horizon (dot(n, wi) > 0) with nonzero unshadowed contribution. This is the
-// per-reservoir predicate [p_hat_i(y) > 0] of the Alg. 6 / GRIS denominator Z
-// (position + normal are all it needs — no full surface reconstruction).
-bool light_ref_support(LightSampleRef ref, float3 pos, float3 n) {
-    float3 wi, contribution;
-    float dist;
-    if (!light_ref_contribution(ref, pos, wi, dist, contribution))
-        return false;
-    return dot(n, wi) > 0.0 && any(contribution > 0.0);
-}
-
 // Simplified target BSDF (§3.13): diffuse + a cheap single-GGX proxy — the
 // target function is arbitrary, so this stays bias-free while being much
 // cheaper per candidate than the full OpenPBR eval.
@@ -208,6 +200,17 @@ float restir_p_hat(float3 n, float3 wo, float3 albedo, float roughness, float me
     float3 f_s = d * f0 / (4.0 * max(dot(n, wo), 0.1));
 
     return luminance((f_d + f_s) * cos_i * contribution);
+}
+
+// Binary support of a stored sample at a surface (pos, shading normal n).
+// Visibility and the target's smooth material factor are deliberately omitted
+// from this support proxy; the geometric domain gate is stable under reuse.
+bool light_ref_support(LightSampleRef ref, float3 pos, float3 n) {
+    float3 wi, contribution;
+    float dist;
+    if (!light_ref_contribution(ref, pos, wi, dist, contribution))
+        return false;
+    return dot(n, wi) > 0.0 && any(contribution > 0.0);
 }
 
 // One RIS candidate from the exact NEE selection distribution

@@ -50,6 +50,8 @@ pub struct VulkanRenderer {
     sync: SyncState,
     scene: Scene,
     frame: usize,
+    /// Monotonic RNG/Sobol sequence; camera motion resets accumulation only.
+    sample_index: u32,
     resized: bool,
     compute_timer: GpuTimer,
     /// Per-kernel wavefront timings (intersect/shade/shadow/... per bounce).
@@ -82,6 +84,12 @@ pub struct VulkanRenderer {
     debug_pixel: Option<u32>,
     /// Last camera pose handed to the GPU — the ReSTIR reprojection source.
     prev_camera: Option<(Vec3, Mat4)>,
+    /// Reservoir/G-buffer history validity is independent of accumulation:
+    /// camera motion restarts accumulation but should preserve ReSTIR history.
+    restir_history_valid: bool,
+    /// Current write index for the two temporal G-buffer images. This cannot
+    /// use the accumulation frame because camera motion resets that counter.
+    restir_parity: bool,
     heatmap_band: (u32, u32),
     last_shader_spv: Option<Arc<PtShaderSet>>,
 }
@@ -135,6 +143,7 @@ impl VulkanRenderer {
             sync,
             scene,
             frame: 0,
+            sample_index: 0,
             resized: false,
             compute_timer,
             stage_timer,
@@ -156,6 +165,8 @@ impl VulkanRenderer {
             debug_flags: 0,
             debug_pixel: None,
             prev_camera: None,
+            restir_history_valid: false,
+            restir_parity: false,
             heatmap_band: (0, heatmap_max_depth),
             last_shader_spv: None,
         })
@@ -209,7 +220,10 @@ impl VulkanRenderer {
     //reset for new camera
     pub fn set_camera_pose(&mut self, location: Vec3, rotation: Mat4) {
         self.scene.set_camera_pose(location, rotation);
-        self.reset_accumulator();
+        // Preserve the last rendered pose and reservoir history: the temporal
+        // passes analytically reproject camera motion. Only accumulation must
+        // restart because the pixel integrals changed.
+        self.frame = 0;
     }
 
     pub fn reset_accumulator(&mut self) {
@@ -220,6 +234,8 @@ impl VulkanRenderer {
         // frame 0; lerp(prev, color, 1) would keep NaNs from stale memory alive.
         self.frame = 0;
         self.prev_camera = None;
+        self.restir_history_valid = false;
+        self.restir_parity = false;
     }
 
     /// Accumulated path-trace samples (includes any in-flight dispatch).
@@ -366,9 +382,7 @@ impl VulkanRenderer {
         // indirect sample and the stale-vertex hazard would surface.
         let restir_gi =
             self.restir_gi && mode == PtDispatch::Wavefront && self.max_bounces >= 2;
-        // frame == 0 covers every invalidation path (camera/scene/resize/
-        // reload all reset the accumulation counter)
-        let history_valid = self.frame > 0;
+        let history_valid = self.restir_history_valid;
         let render_extent = self.path_tracer.render_size();
         let device = &self.ctx.device;
         self.path_tracer.record_dispatch(
@@ -382,6 +396,7 @@ impl VulkanRenderer {
             restir_gi,
             self.restir_unbiased,
             history_valid,
+            self.restir_parity,
             self.max_bounces,
             self.hw_ray_query,
             &mut self.stage_timer,
@@ -405,12 +420,16 @@ impl VulkanRenderer {
             &[submit_info],
             self.sync.frame_fences[frame_index],
         )?;
+        if restir || restir_gi {
+            self.restir_history_valid = true;
+            self.restir_parity = !self.restir_parity;
+        }
 
-        // DBG_FREEZE_FRAME pins cam.frame so both backends reseed identically
-        // (raygen.slang and mega.slang both key off seed_rng(slot, cam.frame)),
-        // which is what makes an A/B probe diff exact rather than statistical.
+        // DBG_FREEZE_FRAME pins both accumulation and stochastic sequence so
+        // wavefront/mega A/B probes use identical samples.
         if path_trace && self.debug_flags & DBG_FREEZE_FRAME == 0 {
             self.frame += 1;
+            self.sample_index = self.sample_index.wrapping_add(1);
         }
 
         Ok(())
@@ -450,8 +469,8 @@ impl VulkanRenderer {
                 PushRender::SetRestirGi(enabled) => {
                     if *enabled != self.restir_gi {
                         self.restir_gi = *enabled;
-                        // frame == 0 also drops HISTORY_VALID, so the stale
-                        // G-buffer/reservoir on toggle can't be reused
+                        // A full reset drops the independent temporal-history
+                        // state, so stale G-buffer/reservoir data cannot reuse.
                         self.reset_accumulator();
                     }
                 }
@@ -713,6 +732,7 @@ impl VulkanRenderer {
         ubo.debug_view = Au32(self.debug_view);
         ubo.debug_flags = Au32(self.debug_flags);
         ubo.debug_pixel = Au32(self.debug_pixel.unwrap_or(u32::MAX));
+        ubo.sample_index = Au32(self.sample_index);
 
         // ReSTIR reprojection source: last frame's pose (current on frame 0)
         let current = (ubo.location.0, ubo.rotation.0);

@@ -24,7 +24,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (tid.x >= cam.resolution.x || tid.y >= cam.resolution.y)
         return;
     uint slot = tid.y * cam.resolution.x + tid.x;
-    uint frame_parity = cam.frame & 1;
+    uint frame_parity = (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
 
     GiReservoir r = gi_unpack(gi_tmp[slot]);
 
@@ -38,7 +38,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float3 n_v = oct_decode(cur_geom.xy);
 
     // decorrelated stream ("GISP" salt)
-    uint rng_state = seed_rng(slot, cam.frame ^ 0x47495350u);
+    uint rng_state = seed_rng(slot, cam.sample_index ^ 0x47495350u);
 
     bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
     float center_m = r.m; // this pixel's own confidence, before tap merges
@@ -64,13 +64,16 @@ void main(uint3 tid: SV_DispatchThreadID) {
             continue;
 
         GiReservoir nb = gi_unpack(gi_tmp[uint(np.y) * cam.resolution.x + uint(np.x)]);
-        if (nb.m <= 0.0 || nb.W <= 0.0)
+        if (nb.m <= 0.0)
             continue;
 
+        // A zero-weight neighbor still represents nb.m candidates. gi_merge
+        // folds that confidence into the normalization without allowing the
+        // null sample to replace the current winner.
         float p_shift = gi_shift_target(nb, x_v, n_v);
-        gi_merge(r, nb, p_shift, rng_state);
+        bool merged = gi_merge(r, nb, p_shift, rng_state);
 
-        if (unbiased && p_shift > 0.0) {
+        if (unbiased && merged) {
             tap_px[tap_count] = np;
             tap_m[tap_count] = nb.m;
             tap_count++;
@@ -85,8 +88,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
         for (uint i = 0; i < tap_count; i++) {
             uint2 p = uint2(tap_px[i]);
             float3 t_pos = gbuf_pos[p].xyz;
-            float3 t_n = oct_decode(gbuf_geom_read(frame_parity, p).xy);
-            if (gi_supports(r.x_s, r.n_s, r.L_o, x_v, t_pos, t_n))
+            float3 tap_n = oct_decode(gbuf_geom_read(frame_parity, p).xy);
+            if (gi_supports(r.x_s, r.n_s, r.L_o,
+                            x_v, t_pos, tap_n))
                 z += tap_m[i];
         }
         gi_finalize(r, z);

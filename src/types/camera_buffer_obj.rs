@@ -40,7 +40,9 @@ pub struct CameraBufferObject {
     /// Probe target as `y * W + x` (the slot == pixel invariant, queues.slang);
     /// `u32::MAX` means no probe.
     pub debug_pixel: Au32,
-    pub _debug_pad: Au32,
+    /// Monotonic stochastic sequence index. Unlike `time` (the accumulation
+    /// frame), camera motion does not reset this value.
+    pub sample_index: Au32,
 }
 
 /// viewport size from resolution
@@ -72,7 +74,7 @@ impl Default for CameraBufferObject {
             debug_view: Au32(0),
             debug_flags: Au32(0),
             debug_pixel: Au32(u32::MAX),
-            _debug_pad: Au32(0),
+            sample_index: Au32(0),
         };
         let resolution = UVec2::new(1920, 1080);
         let rotation = Vec3::new(0., 210., 0.);

@@ -27,7 +27,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (tid.x >= cam.resolution.x || tid.y >= cam.resolution.y)
         return;
     uint slot = tid.y * cam.resolution.x + tid.x;
-    uint frame_parity = cam.frame & 1;
+    uint frame_parity = (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
 
     float4 pos4 = gbuf_pos[tid.xy];
     if (pos4.w <= 0.0) { // primary miss: no visible surface, nothing to reuse
@@ -39,7 +39,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float3 n_v = oct_decode(cur_geom_raw.xy);
 
     // decorrelated from the path stream ("GIRT" salt)
-    uint rng_state = seed_rng(slot, cam.frame ^ 0x47495254u);
+    uint rng_state = seed_rng(slot, cam.sample_index ^ 0x47495254u);
 
     bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
 
@@ -51,6 +51,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
         float3 L_o = path_gi_radiance[slot].xyz;
         gi_update(r, v.xyz, oct16_unpack(asuint(v.w)), L_o,
                   gi_p_hat(L_o) / b1.w, rng_state); // L_o == 0 still counts M
+    } else {
+        // A visible point always generated one bounce-0 BSDF sample. Delta,
+        // transmission, absorption, and other non-reconnectable outcomes are
+        // null candidates for the resampled reflection integral, not missing
+        // candidates. Counting only reconnectable hits conditions the
+        // reservoir on a successful GI path and biases the result bright.
+        r.m = 1.0;
     }
 
     // --- temporal reuse -----------------------------------------------------
@@ -62,7 +69,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if ((pt_push.flags & PT_FLAG_HISTORY_VALID) != 0u) {
         float2 prev_px;
         if (reproject_pixel(x_v, restir_cam.prev_origin.xyz, restir_cam.prev_rotation, prev_px)) {
-            uint2 pp = uint2(prev_px);
+            int2 pp_i = int2(floor(prev_px + 0.5));
+            pp_i = clamp(pp_i, int2(0, 0),
+                         int2(int(cam.resolution.x), int(cam.resolution.y))
+                             - int2(1, 1));
+            uint2 pp = uint2(pp_i);
             // prev depth was measured along the previous camera ray — compare
             // the current point's distance from that camera (DI pattern)
             float prev_t = length(x_v - restir_cam.prev_origin.xyz);
@@ -70,14 +81,18 @@ void main(uint3 tid: SV_DispatchThreadID) {
             float4 prev_geom = gbuf_geom_read(1 - frame_parity, pp);
             if (gbuffer_similar(cur_geom, prev_geom)) {
                 GiReservoir prev_r = gi_unpack(gi_prev[pp.y * cam.resolution.x + pp.x]);
-                if (prev_r.m > RESTIR_GI_M_CLAMP) // bound temporal lag
+                if (prev_r.m > RESTIR_GI_M_CLAMP) { // bound temporal lag
+                    prev_r.w_sum *= RESTIR_GI_M_CLAMP / prev_r.m;
                     prev_r.m = RESTIR_GI_M_CLAMP;
+                }
 
+                // gi_shift_target is zero for a null history reservoir. Its M
+                // still has to be merged; gi_merge deliberately separates
+                // confidence accounting from positive-weight sample selection.
                 float p_shift = gi_shift_target(prev_r, x_v, n_v);
-                gi_merge(r, prev_r, p_shift, rng_state);
+                bool merged = gi_merge(r, prev_r, p_shift, rng_state);
 
-                // matches gi_merge's early-outs: true iff M was folded in
-                if (p_shift > 0.0 && prev_r.W > 0.0 && prev_r.m > 0.0) {
+                if (merged) {
                     history_merged = true;
                     history_m = prev_r.m;
                     history_xv = prev_r.x_v;
@@ -92,7 +107,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
         // domain (its stored anchor + prev G-buffer normal) supports the
         // winner via the reverse shift.
         float z = canonical_m;
-        if (history_merged && gi_supports(r.x_s, r.n_s, r.L_o, x_v, history_xv, history_n))
+        if (history_merged
+            && gi_supports(r.x_s, r.n_s, r.L_o,
+                           x_v, history_xv, history_n))
             z += history_m;
         gi_finalize(r, z);
     } else {

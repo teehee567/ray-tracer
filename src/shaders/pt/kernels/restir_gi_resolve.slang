@@ -38,9 +38,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (tri == INVALID_INDEX)
         return; // primary miss
 
-    // Only pixels whose b0 rebased (reconnectable) excluded their indirect
-    // light from path_radiance; adding a reused GI estimate anywhere else
-    // would double-count. gi_prim_dir.w is the reconnectable flag (shade b0).
+    // Only pixels whose b0 rebased excluded their indirect light from
+    // path_radiance; adding a reused GI estimate elsewhere would double-count.
     float4 dir4 = gi_prim_dir[slot];
     if (dir4.w == 0.0)
         return;
@@ -61,6 +60,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float dist = length(to_s);
     if (dist <= 2.0 * EPS)
         return;
+    if (dot(r.n_s, x_v - r.x_s) <= 0.0)
+        return; // never reconnect through the secondary surface's back side
     float3 wi = to_s / dist;
 
     float pdf;

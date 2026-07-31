@@ -4,20 +4,19 @@
 // Measure convention — unlike DI's area-measure trick, GI samples live in the
 // solid-angle domain of each pixel's visible point, so shifting a sample
 // between pixels (reconnection) carries the Jacobian
-//   |J src->dst| = (|cos phi_dst| / |cos phi_src|) * (d_src^2 / d_dst^2)
+//   |J src->dst| = (cos phi_dst / cos phi_src) * (d_src^2 / d_dst^2)
 // with angles measured at x_s against n_s. The target function is the
 // pixel-independent p_hat = luminance(L_o): merges scale it by J
-// (gi_shift_target), but finalize always divides by the *unscaled* target of
-// the winner — a merged sample is already expressed in the destination
-// domain (Ouyang Alg. 4 / GRIS).
+// (gi_shift_target), but finalize always divides by the unscaled target of the
+// winner.
 //
 // x_v is a per-reservoir domain anchor: each pass re-anchors it to its own
 // pixel's visible point after finalize, so the next shift is always
 // source-anchor -> destination-anchor.
 //
-// Pass chaining stores no w_sum: a finalized reservoir re-streams with weight
-// p_hat * W * m (the GRIS composition), which is exactly the reconstructed
-// w_sum when the source pass finalized with denom = m.
+// Pass chaining persists the exact raw w_sum. Re-streaming transforms that
+// mass by the destination/source target ratio (and Jacobian); W*M cannot
+// reconstruct it after a pass finalized with the unbiased 1/Z denominator.
 import layouts;
 import bindings;
 import rng;
@@ -34,19 +33,20 @@ static const float RESTIR_GI_SPATIAL_RADIUS = 30.0;
 static const float RESTIR_GI_J_MIN = 0.1;
 static const float RESTIR_GI_J_MAX = 10.0;
 
-struct GiReservoirPacked {    // 48 B — host mirrors the stride (wavefront.rs)
+struct GiReservoirPacked {    // 64 B — host mirrors the stride (wavefront.rs)
     float4 v0;                // x_v.xyz (domain anchor), m
     float4 v1;                // x_s.xyz, asfloat(oct16(n_s))
     float4 v2;                // L_o.xyz, W
+    float4 v3;                // raw w_sum, padding
 };
 
 [[vk::binding(3, 2)]] RWStructuredBuffer<GiReservoirPacked> gi_prev; // spatial output = final + next frame's history
 [[vk::binding(4, 2)]] RWStructuredBuffer<GiReservoirPacked> gi_tmp;  // temporal -> spatial handoff
 
-struct GiReservoir {          // working form; w_sum lives in registers only
+struct GiReservoir {
     float3 x_v;               // domain anchor (visible point of the owning pixel)
     float3 x_s;               // sample point (the b1 hit)
-    float3 n_s;               // sample-point shading normal
+    float3 n_s;               // face-forward sample-point geometric normal
     float3 L_o;               // outgoing radiance x_s -> x_v (excludes x_s emission)
     float w_sum;
     float m;                  // confidence (candidate count; canonical = 1/frame)
@@ -73,7 +73,7 @@ GiReservoir gi_unpack(GiReservoirPacked p) {
     r.n_s = oct16_unpack(asuint(p.v1.w));
     r.L_o = p.v2.xyz;
     r.W = p.v2.w;
-    r.w_sum = 0.0;
+    r.w_sum = p.v3.x;
     return r;
 }
 
@@ -82,6 +82,7 @@ GiReservoirPacked gi_pack(GiReservoir r) {
     p.v0 = float4(r.x_v, r.m);
     p.v1 = float4(r.x_s, asfloat(oct16_pack(r.n_s)));
     p.v2 = float4(r.L_o, r.W);
+    p.v3 = float4(r.w_sum, 0.0, 0.0, 0.0);
     return p;
 }
 
@@ -99,8 +100,12 @@ float gi_jacobian(float3 x_s, float3 n_s, float3 xv_dst, float3 xv_src) {
     float d2_src = dot(to_src, to_src);
     if (d2_dst <= 1e-8 || d2_src <= 1e-8)
         return 0.0;
-    float cos_dst = abs(dot(n_s, to_dst)) / sqrt(d2_dst);
-    float cos_src = abs(dot(n_s, to_src)) / sqrt(d2_src);
+    // n_s is the face-forward geometric normal recorded at the secondary
+    // hit. Reconnection through its back side is not a valid shift.
+    float cos_dst = dot(n_s, to_dst) / sqrt(d2_dst);
+    float cos_src = dot(n_s, to_src) / sqrt(d2_src);
+    if (cos_dst <= 1e-4)
+        return 0.0;
     if (cos_src <= 1e-4)
         return 0.0;
     float j = (cos_dst / cos_src) * (d2_src / d2_dst);
@@ -110,8 +115,7 @@ float gi_jacobian(float3 x_s, float3 n_s, float3 xv_dst, float3 xv_src) {
 // Shifted merge target of src's sample at a destination surface: 0 when the
 // sample sits below the destination horizon or the Jacobian is rejected
 // (merge-rejection gates only — never part of the target itself, which would
-// lose energy). Also the unbiased-Z support proxy, visibility ignored (same
-// proxy stance as DI's light_ref_support).
+// lose energy). Visibility is deliberately not part of the reuse target.
 float gi_shift_target(GiReservoir src, float3 xv_dst, float3 n_v_dst) {
     if (dot(n_v_dst, src.x_s - xv_dst) <= 0.0)
         return 0.0;
@@ -144,28 +148,42 @@ void gi_update(inout GiReservoir r, float3 x_s, float3 n_s, float3 L_o,
 }
 
 // Merge a finalized reservoir; p_hat_shifted is gi_shift_target of other's
-// sample at THIS pixel. Clamp other.m before calling for the temporal
-// M-clamp. Early-outs mirror reservoir_merge: callers may treat
-// p_hat_shifted > 0 && other.W > 0 && other.m > 0 as "M was folded in".
-void gi_merge(inout GiReservoir r, GiReservoir other, float p_hat_shifted,
+// sample at THIS pixel. Clamp other.m before calling for the temporal M-clamp.
+//
+// A source reservoir with zero accumulated weight is still a valid stream of
+// `other.m` null candidates. Its confidence must enter the normalization even
+// though it cannot replace the selected sample; otherwise reuse is
+// conditioned on the source path finding light and the GI estimate brightens.
+// The return value says that the source domain/confidence was folded in, not
+// that its selected sample had non-zero shifted weight.
+bool gi_merge(inout GiReservoir r, GiReservoir other, float p_hat_shifted,
               inout uint rng_state) {
-    if (other.m <= 0.0 || other.W <= 0.0 || p_hat_shifted <= 0.0)
-        return;
+    if (other.m <= 0.0)
+        return false;
 
-    float w = p_hat_shifted * other.W * other.m;
-    r.w_sum += w;
     r.m += other.m;
+
+    float p_hat_source = gi_p_hat(other.L_o);
+    if (other.w_sum <= 0.0 || p_hat_source <= 0.0
+        || p_hat_shifted <= 0.0)
+        return true;
+
+    // Re-stream the source's exact accumulated mass in the destination
+    // domain. This remains correct when its previous pass used a Z
+    // denominator: W*M cannot reconstruct w_sum in that case.
+    float w = p_hat_shifted * other.w_sum / p_hat_source;
+    r.w_sum += w;
     if (w > 0.0 && rand(rng_state) * r.w_sum <= w) {
         r.x_s = other.x_s;
         r.n_s = other.n_s;
         r.L_o = other.L_o;
     }
+    return true;
 }
 
-// W = w_sum / (denom * p_hat(winner)), with the *unscaled* destination-domain
-// target — never a stored/shifted p_hat (DI's reservoir_merge caches the
-// shifted value, which would corrupt this denominator; hence the GI-specific
-// module). Biased reuse passes r.m; unbiased passes Z.
+// W = w_sum / (denom * p_hat(winner)), with the *unscaled* target evaluated
+// in the destination pixel's domain. Biased reuse passes r.m; unbiased passes
+// Z. The caller re-evaluates the selected sample after streaming.
 void gi_finalize(inout GiReservoir r, float denom) {
     float p = gi_p_hat(r.L_o);
     r.W = (p > 0.0 && denom > 0.0) ? r.w_sum / (denom * p) : 0.0;

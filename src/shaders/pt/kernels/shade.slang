@@ -45,6 +45,39 @@ void store_gi_radiance(uint slot, float3 add) {
     float4 acc = path_gi_radiance[slot];
     path_gi_radiance[slot] = float4(acc.xyz + add, acc.w);
 }
+
+// The compact GI sample stores already-shaded outgoing radiance at x_s. That
+// quantity can only be reconnected when changing the direction back to x_v
+// does not expose a sharp/directional secondary response. Reusing it across a
+// glossy, transmissive, SSS, coat, fuzz, or cutout vertex would require
+// storing the suffix directions and re-evaluating the full x_s BSDF.
+//
+// Keep a conservative roughness gate for the broad reflection case (the
+// practical ReSTIR-GI shift) and route everything else through the ordinary
+// path instead. This partitions path space: rejected paths remain vanilla;
+// accepted paths alone are removed from path_radiance and resampled.
+bool gi_secondary_reconnectable(OpenPBRSurface s) {
+    static const float EPS_LOBE = 1e-4;
+    static const float MIN_RECONNECT_ROUGHNESS = 0.5;
+
+    if (s.geometry_opacity < 1.0 - EPS_LOBE
+        || s.transmission_weight > EPS_LOBE
+        || s.subsurface_weight > EPS_LOBE
+        || s.fuzz_weight > EPS_LOBE
+        || s.thin_film_weight > EPS_LOBE
+        || abs(s.specular_anisotropy) > EPS_LOBE)
+        return false;
+
+    bool has_base_specular = s.specular_weight > EPS_LOBE
+                          || s.base_metalness > EPS_LOBE;
+    if (has_base_specular
+        && s.specular_roughness < MIN_RECONNECT_ROUGHNESS)
+        return false;
+    if (s.coat_weight > EPS_LOBE
+        && s.coat_roughness < MIN_RECONNECT_ROUGHNESS)
+        return false;
+    return true;
+}
 #endif
 
 // Interior transport (§3.11). Returns true when the segment ended on a
@@ -116,7 +149,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     float3 beta = tp.xyz;
     float prev_pdf = tp.w;
     uint2 pixel = uint2(slot % cam.resolution.x, slot / cam.resolution.x);
-    PathSampler sp = make_path_sampler(pixel, cam.frame, bounce, path_rng[slot],
+    PathSampler sp = make_path_sampler(pixel, cam.sample_index, bounce, path_rng[slot],
                                        cam.sampler_mode);
     uint media = path_media[slot];
 
@@ -165,7 +198,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     // for misses too, so a now-miss pixel never resolves a stale hit.
     if (gi_on && bounce == 0u) {
         gi_prim_hit[slot] = hit_raw;
-        gi_prim_dir[slot] = float4(rd, 0);
+        gi_prim_dir[slot] = float4(rd, 0.0);
     }
 #endif
 
@@ -197,8 +230,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
             aov_albedo[pixel] = float4(1, 1, 1, 0);
             aov_normal[pixel] = float4(0, 0, 0, 0);
 #ifdef PT_RESTIR
-            if (gi_writes_gbuffer)
-                gbuffer_write_miss(pixel, cam.frame);
+            if (gi_writes_gbuffer) {
+                uint restir_parity =
+                    (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
+                gbuffer_write_miss(pixel, restir_parity);
+            }
 #endif
         }
         // MIS against env NEE (sample_lights / bounce-0 ReSTIR candidates
@@ -226,9 +262,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
         if (gi_active && bounce == 1u) {
             // env seen through the b0 BSDF = direct light at x_v (BSDF arm,
             // MIS-paired with b0 env-NEE / ReSTIR DI). Refold beta1, keep in
-            // path_radiance, and invalidate the GI sample (no x_s surface).
+            // path_radiance. Keep beta1.w active so the GI stream counts this
+            // escape as a zero-weight candidate; dropping it would condition
+            // reuse on the b0 ray hitting a secondary surface and brighten GI.
             store_radiance(slot, gb.xyz * env_c);
-            path_gi_beta1[slot] = float4(gb.xyz, 0.0); // invalidate (no x_s)
         } else if (gi_active) {
             store_gi_radiance(slot, env_c); // b >= 2: part of L_o
         } else
@@ -283,10 +320,33 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
 #ifdef PT_RESTIR
+    // A primary surface can gather a safe GI sample even when this frame's
+    // own b0 draw lands in the complementary (glossy/transmissive) domain.
+    // Alpha passthrough and hero-dispersive surfaces are excluded because the
+    // resolve pass cannot reconstruct their stochastic/spectral state.
+    if (gi_on && bounce == 0u && hero == 0u
+        && s.geometry_opacity >= 1.0 - 1e-4)
+        gi_prim_dir[slot] = float4(rd, 1.0);
+
     // ReSTIR GI sample point: the b1 hit is x_s. Recorded before any absorb/RR
     // exit so an absorbed-at-b1 path still yields a valid zero-radiance sample.
-    if (gi_active && bounce == 1u)
-        path_gi_vertex[slot] = float4(g.p, asfloat(oct16_pack(ffnormal)));
+    if (gi_active && bounce == 1u) {
+        if (gi_secondary_reconnectable(s)) {
+            // The reconnection Jacobian is geometric. A shading/normal-map
+            // normal can point through the actual triangle and invalidate it.
+            float3 gi_n = dot(g.ng, rd) <= 0.0 ? g.ng : -g.ng;
+            path_gi_vertex[slot] = float4(g.p, asfloat(oct16_pack(gi_n)));
+        } else {
+            // This compact reservoir cannot shift the directional response at
+            // x_s. Undo the b0 rebase before emitter/NEE/continuation work, so
+            // the complete path contribution is byte-for-byte the vanilla
+            // estimator. The GI pass sees one null candidate (beta1.w == 0)
+            // and may still gather safe candidates from other pixels.
+            beta *= gb.xyz;
+            path_gi_beta1[slot] = float4(0, 0, 0, 0);
+            gi_active = false;
+        }
+    }
 #endif
 
     // --- 2.5 denoiser AOVs at b == 0 (M-D) — every primary hit lands here,
@@ -299,7 +359,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
         // (the GI passes read gbuf_pos/gbuf_geom). Fields match restir_surface.
         if (gi_writes_gbuffer) {
             float rough = coat_roughen_base(s.specular_roughness, s.coat_roughness, s.coat_weight);
-            gbuffer_write(pixel, cam.frame, g.p, t_hit, ffnormal, rough,
+            uint restir_parity =
+                (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
+            gbuffer_write(pixel, restir_parity, g.p, t_hit, ffnormal, rough,
                           s.base_color, triangles[tri_idx].material_idx);
         }
 #endif
@@ -392,17 +454,18 @@ void main(uint3 tid: SV_DispatchThreadID) {
         // final reservoir (post-spatial); full BSDF eval here, one final
         // shadow ray. Bounces >= 1 keep standard NEE below.
         Reservoir r = r_prev[slot];
+        if (r.m <= 0.0) {
+            restir_here = false; // no DI candidate domain: fall back to NEE below
+        }
         float3 wi_r, contribution;
         float dist_r;
-        if (r.w > 0.0 && light_ref_contribution(r.y, g.p, wi_r, dist_r, contribution)) {
+        if (restir_here && r.w > 0.0
+            && light_ref_contribution(r.y, g.p, wi_r, dist_r, contribution)) {
             float bsdf_pdf;
             float3 f = bsdf_eval(s, g, wo, wi_r, bsdf_pdf);
-            // MIS against BSDF sampling, so this direct estimate and the
-            // bounce-1 emitter-hit term (step 3, weighted by w_bsdf) sum to
-            // the full direct lighting instead of double-counting. Point
-            // lights are delta -> weight 1 (no BSDF ray ever reaches them).
-            // contribution * r.w is the solid-angle estimate, so nee_pdf here
-            // is the standard NEE solid-angle pdf of the selected sample.
+            // The RIS weight corrects the reservoir-selected distribution, so
+            // the original NEE PDF still defines a valid MIS partition of the
+            // integrand against the bounce-1 BSDF arm.
             float mis_w = 1.0;
             uint kind = light_ref_kind(r.y);
             if (kind == LIGHT_REF_TRI) {
@@ -410,8 +473,6 @@ void main(uint3 tid: SV_DispatchThreadID) {
                 float nee_pdf = light_pdf_for_hit(et.tri_index, dist_r, wi_r, g.p);
                 mis_w = power_heuristic(nee_pdf, bsdf_pdf);
             } else if (kind == LIGHT_REF_ENV) {
-                // pairs with the miss-branch weight: the competing estimator
-                // is the bounce-1 BSDF ray escaping to the environment
                 mis_w = power_heuristic(env_light_pdf(wi_r), bsdf_pdf);
             }
             float3 c = beta * f * contribution * r.w * mis_w;
@@ -505,7 +566,6 @@ void main(uint3 tid: SV_DispatchThreadID) {
         if (!bs.is_delta && bs.event == EVENT_REFLECT && hero == 0u) {
             path_gi_beta1[slot] = float4(beta * bs.f / bs.pdf, bs.pdf);
             beta = float3(1, 1, 1);
-            gi_prim_dir[slot] = float4(rd, 1.0); // mark reconnectable: resolve may add GI
         } else {
             // not reconnectable: indirect stays in path_radiance (vanilla), so
             // resolve must skip this pixel even if reuse fills its reservoir.

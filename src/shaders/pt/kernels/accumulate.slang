@@ -72,7 +72,10 @@ void main(uint3 tid: SV_DispatchThreadID) {
                     || cam.debug_view == DBG_VIEW_FURNACE
                     || cam.debug_view == DBG_VIEW_QUEUE)
         ? filmic_tone_mapping(next.rgb)
-        : wavefront_debug_view(tid.xy, cam.frame & 1u, next.rgb);
+        : wavefront_debug_view(
+            tid.xy,
+            (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u,
+            next.rgb);
     framebuffer[coord] = float4(shown, next.a);
 
     if (dbg_on(slot)) {

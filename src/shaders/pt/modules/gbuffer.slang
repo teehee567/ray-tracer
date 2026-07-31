@@ -6,7 +6,9 @@
 //
 // Host touchpoints: rgba images at set 1 bindings 10–12 and 16 (gbuf_geom is
 // an arrayed binding of 2 for the temporal ping-pong), resolution-sized,
-// GENERAL layout, reallocated on resize. Ping-pong parity = frame & 1.
+// GENERAL layout, reallocated on resize. Ping-pong parity is carried in
+// PT_FLAG_RESTIR_PARITY so camera-motion accumulation resets do not alias the
+// current and previous images.
 
 // gbuf_pos:  xyz = world position, w = hit t (0 => miss)
 [[vk::binding(10, 1)]] [format("rgba32f")] RWTexture2D<float4> gbuf_pos;
@@ -54,16 +56,16 @@ void gbuf_geom_write(uint parity, uint2 pixel, float4 value) {
         gbuf_geom[1][pixel] = value;
 }
 
-void gbuffer_write(uint2 pixel, uint frame, float3 pos, float t, float3 n,
+void gbuffer_write(uint2 pixel, uint parity, float3 pos, float t, float3 n,
                    float roughness, float3 albedo, uint mat_id) {
     gbuf_pos[pixel] = float4(pos, t);
-    gbuf_geom_write(frame & 1, pixel, float4(oct_encode(n), t, roughness));
+    gbuf_geom_write(parity & 1, pixel, float4(oct_encode(n), t, roughness));
     aov_albedo[pixel] = float4(albedo, float(mat_id));
 }
 
-void gbuffer_write_miss(uint2 pixel, uint frame) {
+void gbuffer_write_miss(uint2 pixel, uint parity) {
     gbuf_pos[pixel] = float4(0, 0, 0, 0);
-    gbuf_geom_write(frame & 1, pixel, float4(0, 0, 0, 0));
+    gbuf_geom_write(parity & 1, pixel, float4(0, 0, 0, 0));
     aov_albedo[pixel] = float4(0, 0, 0, 0);
 }
 

@@ -828,7 +828,7 @@ struct Reservoir { LightSampleRef y; float w_sum; float M; float W; float p_hat_
 Target `p̂(x) = luminance(bsdf_eval_simplified · Le · G)` — diffuse+GGX only (§3.13), no visibility.
 
 Two fixed-role buffers: `R_prev` (last frame's final reservoirs), `R_tmp`.
-- **`restir_di_temporal`** (8×8): **M = 32 candidates** via the exact NEE selection distribution as source pdf; 1 shadow ray on the selected candidate (kill if occluded); reproject → similarity test vs prev G-buffer (depth within 10 % relative, normal dot > 0.9), **M-clamp prev ≤ 20·32**, merge → `R_tmp`; writes current G-buffer.
+- **`restir_di_temporal`** (8×8): **M = 8 candidates** via the exact NEE selection distribution as source pdf; 1 shadow ray on the selected candidate (kill if occluded); reproject → similarity test vs prev G-buffer (depth within 10 % relative, normal dot > 0.9), **M-clamp prev ≤ 20·8**, merge → `R_tmp`; writes current G-buffer.
 - **`restir_di_spatial`** (8×8): 5 taps, radius 30 px, same similarity tests, `R_tmp` → `R_prev`. One pass v1.
 - **`shade` b == 0** (gated by `flags & RESTIR_DI`): contribution = `bsdf_eval(y)·Le·G·W` (full eval here, not simplified), one final `ShadowRay`. Bounces ≥ 1 keep standard NEE.
 
@@ -836,7 +836,7 @@ Frame graph: `raygen → intersect₀ → restir_temporal → restir_spatial →
 
 **Reprojection** (pinhole approx): world pos from `gbuf_pos` → rotate into prev camera frame → scale to `l.z = −focus_distance` → invert the affine viewport mapping of `generate_ray` (with y-flip). Out-of-bounds/similarity-fail ⇒ temporal M = 0.
 
-**Bias stance:** started **biased** (naive merge — mild edge darkening, bounded by similarity tests + candidate visibility). **Unbiased reuse shipped 2026-07-15** (Bitterli 2020 Alg. 6 / GRIS 1/Z): `PT_FLAG_RESTIR_UNBIASED` swaps the finalize normalization `1/M`→`1/Z`, where Z sums only the confidences of reservoirs whose own surface could have produced the chosen sample (`light_ref_support`). Spatial retests each merged tap against the current-frame G-buffer; temporal retests the history against the previous normal. Flag off = the original biased 1/M merge; `RESTIR_DI` flag off still gives plain-NEE ground truth for A/B.
+**Bias stance:** started **biased** (naive merge — mild edge darkening, bounded by similarity tests + candidate visibility). **Unbiased reuse shipped 2026-07-15** (Bitterli 2020 Alg. 6 / GRIS 1/Z): `PT_FLAG_RESTIR_UNBIASED` swaps the finalize normalization `1/M`→`1/Z`, where Z sums only the confidences of reservoirs whose geometric domain could have produced the chosen sample (`light_ref_support`). Spatial retests each merged tap against the current-frame G-buffer; temporal retests history against the previous normal. Each reservoir retains raw `w_sum` separately from the final `1/Z` contribution weight so unbiased reservoirs compose correctly across passes. Flag off = the original biased 1/M merge; `RESTIR_DI` flag off still gives plain-NEE ground truth for A/B.
 
 **Invalidation / accumulation policy change:** `frame == 0` ⇒ shader ignores `R_prev`; scene/material edits + resize ⇒ host zero-fills reservoirs + G-buffer. Camera motion keeps reservoir history while still resetting the accumulator — **product-visible reset-policy change**.
 
@@ -856,7 +856,7 @@ Per-pixel reservoir over indirect path samples: reconnection vertex (pos+normal)
 | M-C | full wavefront: bounce loop, shadow-queue NEE, MIS via `throughput.w`, RR, firefly clamp, tonemap. **GLSL path tracer retired after signoff** | converged relMSE vs M-A below noise; queue counts shrink monotonically; perf ≥ M-A on bounce-heavy scene |
 | B1–B5 | OpenPBR completion track (§3.16) — lands on the wavefront shade kernel, parallel to M-D+ | per-milestone furnace + reference-scene gates (§3.16) |
 | M-D | G-buffer + `debug_view` selector (albedo/normal/depth/roughness/mat-id/lobe-index/queue-occupancy/bounce-heatmap/furnace) | visual; feature-log "debug channels" done |
-| M-E | ReSTIR DI candidates-only (M=32 RIS + both visibilities; reuse stubbed) | **converged image == M-C reference** (key unbiasedness gate); lower 1-frame variance on many-light scene |
+| M-E | ReSTIR DI candidates-only (M=8 RIS + both visibilities; reuse stubbed) | **converged image == M-C reference** (key unbiasedness gate); lower 1-frame variance on many-light scene |
 | M-F | temporal reuse (reprojection, M-clamp, frame-0 invalidation) | static converges without drift; moving camera: no ghosting; flag off ⇒ M-E image |
 | M-G | spatial reuse (1 pass, 5 taps/30 px) | noise A/B; edge bias bounded and documented |
 | M-H | future work (unscheduled): ReSTIR GI, HW ray query / CWBVH inside intersect only, material-sorted shading, wave-aggregated queue atomics, ray-cone LOD, env-map NEE + env ReSTIR candidates, blue-noise, colored shadow rays through media, volume NEE (equiangular), Kulla–Conty reciprocal ms-comp, EON CLTC sampling, coat normal support, denoiser fed by AOVs | — |

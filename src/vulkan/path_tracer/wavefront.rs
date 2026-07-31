@@ -53,6 +53,7 @@ const FLAG_RESTIR_DI: u32 = 1;
 const FLAG_HISTORY_VALID: u32 = 2;
 const FLAG_RESTIR_UNBIASED: u32 = 4;
 const FLAG_RESTIR_GI: u32 = 8;
+const FLAG_RESTIR_PARITY: u32 = 16;
 
 const RAYGEN_SPV: &[u8] = include_bytes!("../../shaders/out/pt_raygen.spv");
 const INTERSECT_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect.spv");
@@ -343,7 +344,7 @@ impl RestirResources {
             Ok(())
         })?;
 
-        // GI reservoir stride is 48 B (gi_reservoir.slang GiReservoirPacked);
+        // GI reservoir stride is 64 B (gi_reservoir.slang GiReservoirPacked);
         // the five side channels are one float4 (16 B) per pixel.
         let gi_res = |bytes: u64| Buffer::new(ctx, (bytes * pixel_count).max(bytes), storage, device_local);
 
@@ -355,8 +356,8 @@ impl RestirResources {
             gbuf_geom,
             aov_albedo,
             aov_normal,
-            gi_prev: gi_res(48)?,
-            gi_tmp: gi_res(48)?,
+            gi_prev: gi_res(64)?,
+            gi_tmp: gi_res(64)?,
             gi_beta1: gi_res(16)?,
             gi_radiance: gi_res(16)?,
             gi_vertex: gi_res(16)?,
@@ -775,6 +776,7 @@ impl Wavefront {
         restir_gi: bool,
         restir_unbiased: bool,
         history_valid: bool,
+        restir_parity: bool,
         max_bounces: u32,
         use_hw_rq: bool,
         timer: &mut StageTimer,
@@ -838,7 +840,8 @@ impl Wavefront {
         let flags = if restir_enabled { FLAG_RESTIR_DI } else { 0 }
             | if restir_gi { FLAG_RESTIR_GI } else { 0 }
             | if restir_any && history_valid { FLAG_HISTORY_VALID } else { 0 }
-            | if restir_any && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 };
+            | if restir_any && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 }
+            | if restir_any && restir_parity { FLAG_RESTIR_PARITY } else { 0 };
 
         // raygen reads pt_push.flags (the GI-clear gate) and runs before the
         // per-bounce push below, so seed the push constant up front.

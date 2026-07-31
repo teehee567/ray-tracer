@@ -58,10 +58,11 @@ void main(uint3 tid: SV_DispatchThreadID) {
         queue_headers[QUEUE_SHADOW] = empty;
     }
 
-    uint rng_state = seed_rng(slot, cam.frame);
+    uint rng_state = seed_rng(slot, cam.sample_index);
     // generate_ray takes the full sampler so camera AA/lens draws use the
     // selected sequence (PCG mode returns rand()-equivalent draws).
-    PathSampler sp = make_path_sampler(tid.xy, cam.frame, 0u, rng_state, cam.sampler_mode);
+    PathSampler sp = make_path_sampler(tid.xy, cam.sample_index, 0u,
+                                       rng_state, cam.sampler_mode);
     Ray ray = generate_ray(tid.xy, sp);
     rng_state = sp.pcg;
 

@@ -26,7 +26,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     if (tid.x >= cam.resolution.x || tid.y >= cam.resolution.y)
         return;
     uint slot = tid.y * cam.resolution.x + tid.x;
-    uint frame_parity = cam.frame & 1;
+    uint frame_parity = (pt_push.flags & PT_FLAG_RESTIR_PARITY) != 0u ? 1u : 0u;
 
     Reservoir r = r_tmp[slot];
     PrimarySurface ps = load_primary_surface(slot);
@@ -36,7 +36,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
     }
 
     // decorrelated stream ("SPAT" salt)
-    uint rng_state = seed_rng(slot, cam.frame ^ 0x53504154u);
+    uint rng_state = seed_rng(slot, cam.sample_index ^ 0x53504154u);
     float4 cur_geom = float4(oct_encode(ps.n), ps.t, ps.rough);
 
     bool unbiased = (pt_push.flags & PT_FLAG_RESTIR_UNBIASED) != 0u;
@@ -73,10 +73,9 @@ void main(uint3 tid: SV_DispatchThreadID) {
         if (light_ref_contribution(nb.y, ps.pos, wi, dist, contribution))
             p_hat_here = restir_p_hat(ps.n, ps.wo, ps.albedo, ps.rough, ps.metal,
                                       wi, contribution);
-        reservoir_merge(r, nb, p_hat_here, rng_state);
+        bool merged = reservoir_merge(r, nb, p_hat_here, rng_state);
 
-        // p_hat_here > 0 is exactly when reservoir_merge folded nb.m into r.m.
-        if (unbiased && p_hat_here > 0.0) {
+        if (unbiased && merged) {
             tap_px[tap_count] = np;
             tap_m[tap_count] = nb.m;
             tap_count++;
@@ -87,13 +86,13 @@ void main(uint3 tid: SV_DispatchThreadID) {
         // Z = summed confidence of the reservoirs whose surface could have
         // produced r.y. The center always can (r.p_hat_y > 0 for a valid
         // winner); each tap is retested against the chosen sample using its
-        // current-frame position + normal from the G-buffer.
+        // current-frame position and normal.
         float z = center_m;
         for (uint i = 0; i < tap_count; i++) {
             uint2 p = uint2(tap_px[i]);
-            float3 t_pos = gbuf_pos[p].xyz;
-            float3 t_n = oct_decode(gbuf_geom_read(frame_parity, p).xy);
-            if (light_ref_support(r.y, t_pos, t_n))
+            float3 tap_pos = gbuf_pos[p].xyz;
+            float3 tap_n = oct_decode(gbuf_geom_read(frame_parity, p).xy);
+            if (light_ref_support(r.y, tap_pos, tap_n))
                 z += tap_m[i];
         }
         reservoir_finalize_z(r, z);

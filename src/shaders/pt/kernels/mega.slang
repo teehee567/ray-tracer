@@ -297,7 +297,7 @@ void main(uint3 tid: SV_DispatchThreadID) {
         return;
 
     uint pixel_index = tid.y * cam.resolution.x + tid.x;
-    uint rng_state = seed_rng(pixel_index, cam.frame);
+    uint rng_state = seed_rng(pixel_index, cam.sample_index);
 
     bool dbg = dbg_on(pixel_index);
     // Mega is compiled without PT_LUTS / PT_RESTIR / PT_SSS_WALK and has no
@@ -309,7 +309,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
 
     // one sampler for the whole path (rebased per bounce inside path_trace), so
     // the megakernel reference runs the exact same sampler as the wavefront.
-    PathSampler sp = make_path_sampler(tid.xy, cam.frame, 0u, rng_state, cam.sampler_mode);
+    PathSampler sp = make_path_sampler(tid.xy, cam.sample_index, 0u,
+                                       rng_state, cam.sampler_mode);
     Ray ray = generate_ray(tid.xy, sp);
     PrimaryInfo prim;
     float3 raw = path_trace(ray, sp, pixel_index, prim);
