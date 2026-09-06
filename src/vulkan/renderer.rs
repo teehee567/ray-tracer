@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use ash::vk;
 use crossbeam_channel::Sender;
 use glam::{Mat3, Mat4, Vec3};
 use log::info;
-use vulkanalia::prelude::v1_0::*;
-use vulkanalia::vk::{KhrSwapchainExtensionDeviceCommands, SuccessCode};
 use winit::window::Window;
 
 use crate::fps_counter::FPSCounter;
@@ -252,17 +251,13 @@ impl VulkanRenderer {
             .ctx
             .device
             .get_fence_status(self.sync.frame_fences[frame_index])?;
-        Ok(status == vk::SuccessCode::SUCCESS)
+        Ok(status)
     }
 
     pub unsafe fn present_ready(&self) -> Result<bool> {
         let device = &self.ctx.device;
 
-        match device.get_fence_status(self.sync.present_fence)? {
-            SuccessCode::SUCCESS => Ok(true),
-            SuccessCode::NOT_READY => Ok(false),
-            _ => unreachable!(),
-        }
+        Ok(device.get_fence_status(self.sync.present_fence)?)
     }
 
     pub unsafe fn dispatch_compute(&mut self, frame_index: usize) -> Result<()> {
@@ -300,8 +295,8 @@ impl VulkanRenderer {
         let signal_semaphores = &[self.sync.compute_timeline];
         let signal_values = &[timeline_value];
         let mut timeline_info =
-            vk::TimelineSemaphoreSubmitInfo::builder().signal_semaphore_values(signal_values);
-        let submit_info = vk::SubmitInfo::builder()
+            vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(signal_values);
+        let submit_info = vk::SubmitInfo::default()
             .command_buffers(command_buffers)
             .signal_semaphores(signal_semaphores)
             .push_next(&mut timeline_info);
@@ -350,7 +345,7 @@ impl VulkanRenderer {
         let render_extent = self.path_tracer.render_size();
         let panel_width = self.gui.panel_width();
 
-        let result = device.acquire_next_image_khr(
+        let result = self.ctx.swapchain_loader.acquire_next_image(
             self.swapchain.swapchain,
             u64::MAX,
             self.sync.image_available_semaphore,
@@ -417,8 +412,8 @@ impl VulkanRenderer {
         ];
         let wait_values = &[0, self.sync.slot_timeline_values[frame_index]];
         let mut timeline_info =
-            vk::TimelineSemaphoreSubmitInfo::builder().wait_semaphore_values(wait_values);
-        let submit_info = vk::SubmitInfo::builder()
+            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(wait_values);
+        let submit_info = vk::SubmitInfo::default()
             .wait_semaphores(wait_semaphores)
             .wait_dst_stage_mask(&wait_stage_masks)
             .command_buffers(command_buffers)
@@ -444,14 +439,16 @@ impl VulkanRenderer {
 
         let swapchains = &[self.swapchain.swapchain];
         let image_indices = &[image_index as u32];
-        let present_info = vk::PresentInfoKHR::builder()
+        let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(signal_semaphores)
             .swapchains(swapchains)
             .image_indices(image_indices);
 
-        let result = device.queue_present_khr(self.ctx.present_queue, &present_info);
-        let changed = result == Ok(vk::SuccessCode::SUBOPTIMAL_KHR)
-            || result == Err(vk::ErrorCode::OUT_OF_DATE_KHR);
+        let result = self
+            .ctx
+            .swapchain_loader
+            .queue_present(self.ctx.present_queue, &present_info);
+        let changed = result == Ok(true) || result == Err(vk::Result::ERROR_OUT_OF_DATE_KHR);
         if self.resized || changed {
             self.resized = false;
         } else if let Err(e) = result {
@@ -500,7 +497,7 @@ impl VulkanRenderer {
         self.heatmap.destroy(device);
         self.path_tracer.destroy(device);
         self.sync.destroy(device, self.ctx.command_pool);
-        self.swapchain.destroy(device);
+        self.swapchain.destroy(&self.ctx);
         self.ctx.destroy();
     }
 }

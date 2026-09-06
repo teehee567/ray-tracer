@@ -1,9 +1,9 @@
 mod descriptors;
 
 use anyhow::Result;
+use ash::{Device, vk};
 use glam::UVec2;
 use log::info;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::scene::Scene;
 use crate::types::CameraBufferObject;
@@ -305,7 +305,7 @@ impl PathTracer {
         query_pool: vk::QueryPool,
         path_trace: bool,
     ) -> Result<()> {
-        let info = vk::CommandBufferBeginInfo::builder();
+        let info = vk::CommandBufferBeginInfo::default();
 
         device.begin_command_buffer(command_buffer, &info)?;
 
@@ -320,7 +320,7 @@ impl PathTracer {
 
         if path_trace && render_extent.x > 0 && render_extent.y > 0 {
             // serialize accumulator access across submissions
-            let accumulate_barrier = vk::MemoryBarrier::builder()
+            let accumulate_barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
             device.cmd_pipeline_barrier(

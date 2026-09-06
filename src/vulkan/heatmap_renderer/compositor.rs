@@ -1,4 +1,4 @@
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use crate::vulkan::core::{
     buffer::Buffer,
@@ -144,10 +144,9 @@ impl Compositor {
     ) {
         device.cmd_fill_buffer(cb, self.max_buffer.buffer, 0, vk::WHOLE_SIZE, 0);
 
-        let to_compute = vk::MemoryBarrier::builder()
+        let to_compute = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-            .build();
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
         device.cmd_pipeline_barrier(
             cb,
             vk::PipelineStageFlags::TRANSFER,
@@ -174,10 +173,9 @@ impl Compositor {
             1,
         );
 
-        let to_fragment = vk::MemoryBarrier::builder()
+        let to_fragment = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .build();
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
         device.cmd_pipeline_barrier(
             cb,
             vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -263,7 +261,7 @@ impl Compositor {
         set_layout: vk::DescriptorSetLayout,
     ) -> Result<vk::PipelineLayout> {
         let set_layouts = [set_layout];
-        let info = vk::PipelineLayoutCreateInfo::builder().set_layouts(&set_layouts);
+        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
         Ok(device.create_pipeline_layout(&info, None)?)
     }
 
@@ -278,16 +276,14 @@ impl Compositor {
             create_shader_module(device, include_bytes!("../../shaders/out/compositor.frag.spv"))?;
 
         let shaders = [
-            vk::PipelineShaderStageCreateInfo::builder()
+            vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(vert)
-                .name(b"main\0")
-                .build(),
-            vk::PipelineShaderStageCreateInfo::builder()
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(frag)
-                .name(b"main\0")
-                .build(),
+                .name(c"main"),
         ];
 
         let vertex_bindings = [];
@@ -319,7 +315,7 @@ impl Compositor {
     }
 
     fn composite_blend_attachment() -> vk::PipelineColorBlendAttachmentState {
-        vk::PipelineColorBlendAttachmentState::builder()
+        vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(false)
             .color_write_mask(
                 vk::ColorComponentFlags::R
@@ -327,7 +323,6 @@ impl Compositor {
                     | vk::ColorComponentFlags::B
                     | vk::ColorComponentFlags::A,
             )
-            .build()
     }
 
     pub(super) unsafe fn destroy(&mut self, device: &Device) {

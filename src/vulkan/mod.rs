@@ -1,5 +1,5 @@
 //! The Vulkan backend. The rest of the crate interacts with it solely
-//! through [`VulkanRenderer`] and [`OFFSCREEN_FRAME_COUNT`]; no vulkanalia
+//! through [`VulkanRenderer`] and [`OFFSCREEN_FRAME_COUNT`]; no ash
 //! types escape this module.
 
 pub mod constants;

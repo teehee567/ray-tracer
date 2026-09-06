@@ -1,7 +1,8 @@
-use vulkanalia::{Version, vk};
+use std::ffi::CStr;
 
-pub const VALIDATION_LAYER: vk::ExtensionName =
-    vk::ExtensionName::from_bytes(b"VK_LAYER_KHRONOS_validation");
+use ash::vk;
+
+pub const VALIDATION_LAYER: &CStr = c"VK_LAYER_KHRONOS_validation";
 
 /// Validation defaults to on in debug builds only; flip this to force it on/off.
 pub const VALIDATION_ENABLED: bool = cfg!(debug_assertions);
@@ -21,11 +22,11 @@ pub const VALIDATION_GPU_ASSISTED: bool = false;
 
 pub const VALIDATION_DEBUG_PRINTF: bool = false;
 
-pub const DEVICE_EXTENSIONS: &[vk::ExtensionName] = &[
-    vk::KHR_SWAPCHAIN_EXTENSION.name,
-    vk::KHR_SHADER_NON_SEMANTIC_INFO_EXTENSION.name,
+pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+    ash::khr::swapchain::NAME,
+    ash::khr::shader_non_semantic_info::NAME,
 ];
 
-pub const PORTABILITY_MACOS_VERSION: Version = Version::new(1, 3, 216);
+pub const PORTABILITY_MACOS_VERSION: u32 = vk::make_api_version(0, 1, 3, 216);
 pub const TILE_SIZE: u32 = 8;
 pub const OFFSCREEN_FRAME_COUNT: usize = 3;

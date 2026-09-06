@@ -1,5 +1,5 @@
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 pub struct SamplerDesc {
     pub filter: vk::Filter,
@@ -14,7 +14,7 @@ pub unsafe fn create_sampler(device: &Device, desc: &SamplerDesc) -> Result<vk::
         _ => vk::SamplerMipmapMode::NEAREST,
     };
 
-    let info = vk::SamplerCreateInfo::builder()
+    let info = vk::SamplerCreateInfo::default()
         .mag_filter(desc.filter)
         .min_filter(desc.filter)
         .mipmap_mode(mipmap_mode)

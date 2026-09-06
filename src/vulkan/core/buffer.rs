@@ -1,7 +1,7 @@
 use std::{ffi::c_void, mem, ptr};
 
 use anyhow::{Result, anyhow};
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use super::context::VulkanContext;
 
@@ -54,7 +54,7 @@ impl Buffer {
         usage: vk::BufferUsageFlags,
         properties: vk::MemoryPropertyFlags,
     ) -> Result<Self> {
-        let info = vk::BufferCreateInfo::builder()
+        let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -62,7 +62,7 @@ impl Buffer {
         let buffer = ctx.device.create_buffer(&info, None)?;
 
         let requirements = ctx.device.get_buffer_memory_requirements(buffer);
-        let memory_info = vk::MemoryAllocateInfo::builder()
+        let memory_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(get_memory_type_index(ctx, properties, requirements)?);
 

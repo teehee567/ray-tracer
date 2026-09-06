@@ -6,9 +6,9 @@ mod textures;
 use std::collections::HashMap;
 
 use anyhow::Result;
+use ash::{Device, vk};
 use egui::TextureId;
 use glam::UVec2;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
 use crate::vulkan::core::context::VulkanContext;

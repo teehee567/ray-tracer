@@ -7,6 +7,8 @@ rust-version = "1.85.0"
 
 [dependencies]
 anyhow = "1"
+ash = "0.38"
+ash-window = "0.13"
 bincode = "2"
 crossbeam-channel = "0.5.15"
 egui = "0.35"
@@ -29,7 +31,6 @@ smallvec = "1.15.2"
 spirq = "1.2.2"
 thiserror = "2"
 tobj = { version = "4", features = ["log"] }
-vulkanalia = { version = "0.35", features = ["libloading", "provisional", "window"] }
 winit = "0.30"
 
 [profile.release]

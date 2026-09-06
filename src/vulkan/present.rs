@@ -1,6 +1,6 @@
 use anyhow::Result;
+use ash::{Device, vk};
 use glam::{Mat4, UVec2};
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::heatmap_renderer::HeatmapRenderer;
 use crate::vulkan::utils::save_frame::SaveImage;
@@ -49,7 +49,7 @@ pub(super) unsafe fn record_present_commands(
 ) -> Result<()> {
     let command_buffer = frame.command_buffer;
     let swapchain_image = swapchain.images[frame.swapchain_index];
-    let begin_info = vk::CommandBufferBeginInfo::builder();
+    let begin_info = vk::CommandBufferBeginInfo::default();
     device.begin_command_buffer(command_buffer, &begin_info)?;
 
     let first_query = frame.frame_index as u32 * 2;
@@ -226,22 +226,20 @@ unsafe fn blit_path_trace_output(
         );
 
         if copy_w > 0 && copy_h > 0 {
-            let copy_region = vk::ImageCopy::builder()
+            let copy_region = vk::ImageCopy::default()
                 .src_subresource(
-                    vk::ImageSubresourceLayers::builder()
+                    vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0)
                         .base_array_layer(0)
-                        .layer_count(1)
-                        .build(),
+                        .layer_count(1),
                 )
                 .dst_subresource(
-                    vk::ImageSubresourceLayers::builder()
+                    vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0)
                         .base_array_layer(0)
-                        .layer_count(1)
-                        .build(),
+                        .layer_count(1),
                 )
                 .src_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                 .dst_offset(vk::Offset3D {
@@ -253,8 +251,7 @@ unsafe fn blit_path_trace_output(
                     width: copy_w,
                     height: copy_h,
                     depth: 1,
-                })
-                .build();
+                });
 
             device.cmd_copy_image(
                 command_buffer,
@@ -267,25 +264,23 @@ unsafe fn blit_path_trace_output(
         }
 
         if let Some(save_image) = frame.save_image {
-            let copy_region = vk::BufferImageCopy::builder()
+            let copy_region = vk::BufferImageCopy::default()
                 .buffer_offset(0)
                 .buffer_row_length(0)
                 .buffer_image_height(0)
                 .image_subresource(
-                    vk::ImageSubresourceLayers::builder()
+                    vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .mip_level(0)
                         .base_array_layer(0)
-                        .layer_count(1)
-                        .build(),
+                        .layer_count(1),
                 )
                 .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
                 .image_extent(vk::Extent3D {
                     width: frame.render_extent.x,
                     height: frame.render_extent.y,
                     depth: 1,
-                })
-                .build();
+                });
 
             device.cmd_copy_image_to_buffer(
                 command_buffer,
@@ -393,7 +388,7 @@ unsafe fn record_swapchain_pass(
             float32: [0.0, 0.0, 0.0, 1.0],
         },
     }];
-    let mut begin_info = vk::RenderPassBeginInfo::builder()
+    let mut begin_info = vk::RenderPassBeginInfo::default()
         .render_pass(render_pass)
         .framebuffer(swapchain.framebuffers[frame.swapchain_index])
         .render_area(render_area);

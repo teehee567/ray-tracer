@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use vulkanalia::prelude::v1_0::*;
+use ash::{Device, vk};
 
 use super::buffer::{Buffer, get_memory_type_index};
 use super::commands::with_single_time;
@@ -39,15 +39,15 @@ impl Default for ImageDesc {
             properties: vk::MemoryPropertyFlags::DEVICE_LOCAL,
             layer_count: 1,
             flags: vk::ImageCreateFlags::empty(),
-            view_type: vk::ImageViewType::_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
         }
     }
 }
 
 impl Image {
     pub unsafe fn new_2d(ctx: &VulkanContext, desc: &ImageDesc) -> Result<Self> {
-        let info = vk::ImageCreateInfo::builder()
-            .image_type(vk::ImageType::_2D)
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
             .format(desc.format)
             .extent(vk::Extent3D {
                 width: desc.width.max(1),
@@ -56,7 +56,7 @@ impl Image {
             })
             .mip_levels(1)
             .array_layers(desc.layer_count)
-            .samples(vk::SampleCountFlags::_1)
+            .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(desc.usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -66,14 +66,14 @@ impl Image {
         let image = ctx.device.create_image(&info, None)?;
 
         let requirements = ctx.device.get_image_memory_requirements(image);
-        let alloc_info = vk::MemoryAllocateInfo::builder()
+        let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(get_memory_type_index(ctx, desc.properties, requirements)?);
 
         let memory = ctx.device.allocate_memory(&alloc_info, None)?;
         ctx.device.bind_image_memory(image, memory, 0)?;
 
-        let view_info = vk::ImageViewCreateInfo::builder()
+        let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(desc.view_type)
             .format(desc.format)
@@ -107,13 +107,12 @@ impl Image {
 }
 
 pub fn subresource_range(layer_count: u32) -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange::builder()
+    vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
         .base_mip_level(0)
         .level_count(1)
         .base_array_layer(0)
         .layer_count(layer_count)
-        .build()
 }
 
 pub fn image_barrier(
@@ -123,8 +122,8 @@ pub fn image_barrier(
     src_access: vk::AccessFlags,
     dst_access: vk::AccessFlags,
     layer_count: u32,
-) -> vk::ImageMemoryBarrier {
-    vk::ImageMemoryBarrier::builder()
+) -> vk::ImageMemoryBarrier<'static> {
+    vk::ImageMemoryBarrier::default()
         .old_layout(old_layout)
         .new_layout(new_layout)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -133,14 +132,13 @@ pub fn image_barrier(
         .subresource_range(subresource_range(layer_count))
         .src_access_mask(src_access)
         .dst_access_mask(dst_access)
-        .build()
 }
 
 /// Record a single image layout transition barrier.
 pub unsafe fn cmd_image_barrier(
     device: &Device,
     command_buffer: vk::CommandBuffer,
-    barrier: vk::ImageMemoryBarrier,
+    barrier: vk::ImageMemoryBarrier<'_>,
     src_stage: vk::PipelineStageFlags,
     dst_stage: vk::PipelineStageFlags,
 ) {
@@ -149,8 +147,8 @@ pub unsafe fn cmd_image_barrier(
         src_stage,
         dst_stage,
         vk::DependencyFlags::empty(),
-        &[] as &[vk::MemoryBarrier],
-        &[] as &[vk::BufferMemoryBarrier],
+        &[] as &[vk::MemoryBarrier<'_>],
+        &[] as &[vk::BufferMemoryBarrier<'_>],
         &[barrier],
     );
 }
@@ -244,15 +242,14 @@ pub unsafe fn upload_pixels(
         let layer_size = (size[0] * size[1] * 4) as u64;
         let regions: Vec<_> = (0..layer_count)
             .map(|layer| {
-                vk::BufferImageCopy::builder()
+                vk::BufferImageCopy::default()
                     .buffer_offset(layer_size * layer as u64)
                     .image_subresource(
-                        vk::ImageSubresourceLayers::builder()
+                        vk::ImageSubresourceLayers::default()
                             .aspect_mask(vk::ImageAspectFlags::COLOR)
                             .mip_level(0)
                             .base_array_layer(layer)
-                            .layer_count(1)
-                            .build(),
+                            .layer_count(1),
                     )
                     .image_offset(vk::Offset3D {
                         x: offset[0] as i32,
@@ -264,7 +261,6 @@ pub unsafe fn upload_pixels(
                         height: size[1],
                         depth: 1,
                     })
-                    .build()
             })
             .collect();
 
@@ -312,7 +308,7 @@ impl Default for TextureDesc {
             format: vk::Format::R8G8B8A8_SRGB,
             layer_count: 1,
             flags: vk::ImageCreateFlags::empty(),
-            view_type: vk::ImageViewType::_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
         }
     }
 }

@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow, bail};
+use ash::vk;
 use spirq::prelude::*;
-use vulkanalia::prelude::v1_0::*;
 
 use crate::vulkan::core::descriptors::{binding as make_binding, pool_size};
 
@@ -67,7 +67,7 @@ pub fn layout_bindings_for_set(
     reflected: &[ReflectedBinding],
     set: u32,
     runtime_counts: &[(u32, u32)],
-) -> Result<Vec<vk::DescriptorSetLayoutBinding>> {
+) -> Result<Vec<vk::DescriptorSetLayoutBinding<'static>>> {
     reflected
         .iter()
         .filter(|b| b.set == set)
@@ -93,7 +93,7 @@ pub fn layout_bindings_for_set(
 }
 
 pub fn pool_sizes(
-    bindings: &[vk::DescriptorSetLayoutBinding],
+    bindings: &[vk::DescriptorSetLayoutBinding<'_>],
     set_count: u32,
 ) -> Vec<vk::DescriptorPoolSize> {
     let mut totals: Vec<(vk::DescriptorType, u32)> = Vec::new();

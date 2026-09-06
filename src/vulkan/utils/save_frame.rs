@@ -1,8 +1,8 @@
 use std::{env, path::PathBuf, slice};
 
 use anyhow::Result;
-use vulkanalia::prelude::v1_0::*;
-use vulkanalia::vk::BufferUsageFlags;
+use ash::vk::BufferUsageFlags;
+use ash::{Device, vk};
 
 use crate::vulkan::core::{buffer::Buffer, context::VulkanContext};
 

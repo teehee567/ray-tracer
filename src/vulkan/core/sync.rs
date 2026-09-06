@@ -1,6 +1,6 @@
 use anyhow::Result;
+use ash::{Device, vk, vk::SemaphoreType};
 use log::info;
-use vulkanalia::{prelude::v1_0::*, vk::SemaphoreType};
 
 use super::commands::allocate_command_buffers;
 use crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
@@ -32,20 +32,20 @@ impl SyncState {
         let present_command_buffer = buffers.pop().unwrap();
         let compute_command_buffers = buffers;
 
-        let semaphore_info = vk::SemaphoreCreateInfo::builder();
+        let semaphore_info = vk::SemaphoreCreateInfo::default();
         let image_available_semaphore = device.create_semaphore(&semaphore_info, None)?;
         let mut render_finished_semaphores = Vec::with_capacity(swapchain_image_count);
         for _ in 0..swapchain_image_count {
             render_finished_semaphores.push(device.create_semaphore(&semaphore_info, None)?);
         }
 
-        let mut timeline_type_info = vk::SemaphoreTypeCreateInfo::builder()
+        let mut timeline_type_info = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(SemaphoreType::TIMELINE)
             .initial_value(0);
-        let timeline_info = vk::SemaphoreCreateInfo::builder().push_next(&mut timeline_type_info);
+        let timeline_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type_info);
         let compute_semaphore = device.create_semaphore(&timeline_info, None)?;
 
-        let fence_info = vk::FenceCreateInfo::builder().flags(vk::FenceCreateFlags::SIGNALED);
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
         let mut frame_fences = Vec::with_capacity(frame_count);
         for _ in 0..frame_count {
             frame_fences.push(device.create_fence(&fence_info, None)?);
