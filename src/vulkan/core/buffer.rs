@@ -59,36 +59,46 @@ impl Buffer {
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
-        let buffer = ctx.device.create_buffer(&info, None)?;
-
-        let requirements = ctx.device.get_buffer_memory_requirements(buffer);
+        // Keep partially allocated buffers safe to destroy if a large
+        // acceleration structure runs out of device memory.
+        let mut buffer = Self {
+            buffer: ctx.device.create_buffer(&info, None)?,
+            size,
+            ..Self::default()
+        };
+        let requirements = ctx.device.get_buffer_memory_requirements(buffer.buffer);
+        let memory_type = get_memory_type_index(ctx, properties, requirements)
+            .inspect_err(|_| buffer.destroy(&ctx.device))?;
         let mut memory_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
-            .memory_type_index(get_memory_type_index(ctx, properties, requirements)?);
+            .memory_type_index(memory_type);
 
         // device-address usage needs the matching allocation flag
-        let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
-            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut flags_info =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         if usage.contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS) {
             memory_info = memory_info.push_next(&mut flags_info);
         }
 
-        let memory = ctx.device.allocate_memory(&memory_info, None)?;
-        ctx.device.bind_buffer_memory(buffer, memory, 0)?;
-
-        let mapped = if properties.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
-            ctx.device
-                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?
-        } else {
-            ptr::null_mut()
-        };
-
-        Ok(Self {
-            buffer,
-            memory,
-            size,
-            mapped,
-        })
+        buffer.memory = ctx
+            .device
+            .allocate_memory(&memory_info, None)
+            .inspect_err(|_| buffer.destroy(&ctx.device))?;
+        ctx.device
+            .bind_buffer_memory(buffer.buffer, buffer.memory, 0)
+            .inspect_err(|_| buffer.destroy(&ctx.device))?;
+        if properties.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            buffer.mapped = ctx
+                .device
+                .map_memory(
+                    buffer.memory,
+                    0,
+                    vk::WHOLE_SIZE,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .inspect_err(|_| buffer.destroy(&ctx.device))?;
+        }
+        Ok(buffer)
     }
 
     pub unsafe fn from_slice<T: Copy>(

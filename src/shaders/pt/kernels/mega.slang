@@ -4,9 +4,8 @@
 // (raygen/intersect/shade/shadow/accumulate) run the exact same modules —
 // M-A exists so any wavefront diff is plumbing, not math (BIGPLAN §2.10).
 //
-// Compiled WITHOUT PT_LUTS: descriptor set 0 only (the host reflects a
-// single set), so layer-energy terms use the analytic fallbacks in
-// albedo_luts.slang instead of the baked tables the wavefront path uses.
+// Both variants use analytic layer-energy terms. Software uses set 0 only.
+// The ray-query variant also uses the wavefront TLAS in set 1.
 import layouts;
 import bindings;
 import rng;
@@ -19,12 +18,16 @@ import tonemap;
 import openpbr;
 import surface;
 import debug;
+#ifdef PT_HW_RQ
+import trace_hw;
+static const uint MEGA_CONFIG = DBG_CFG_HW_RQ;
+#else
+static const uint MEGA_CONFIG = 0u;
+#endif
 
 static const float EPS = 0.001;
 
-// Primary-hit values for the debug views. The wavefront reads these back from
-// the set-1 G-buffer, which mega cannot reach (its pipeline layout is set-0
-// only), so it carries them out of the path loop instead.
+// Carry primary-hit values out of the path loop for the debug views.
 struct PrimaryInfo {
     float3 albedo;
     float3 normal;
@@ -70,7 +73,11 @@ float3 path_trace(Ray primary, inout PathSampler sp, uint slot, out PrimaryInfo 
     // runtime bounce cap, shared with the wavefront host loop
     for (uint bounce = 0; bounce < cam.max_bounces; bounce++) {
         sampler_set_bounce(sp, bounce); // rebase the shared sampler per bounce
+#ifdef PT_HW_RQ
+        Hit hit = trace_closest_hw(ro, rd);
+#else
         Hit hit = trace_closest(ro, rd);
+#endif
 
         if (dbg) {
             dbg_reached(bounce);
@@ -189,15 +196,18 @@ float3 path_trace(Ray primary, inout PathSampler sp, uint slot, out PrimaryInfo 
             if (any(f > 0.0)) {
                 float mis_w = ls.is_delta ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
                 float side = dot(ffnormal, ls.dir) >= 0.0 ? 1.0 : -1.0;
-                bool occluded =
-                    trace_occluded(g.p + side * ffnormal * EPS, ls.dir, ls.dist - 2.0 * EPS);
+                float3 shadow_origin = g.p + side * ffnormal * EPS;
+                float shadow_max = ls.dist - 2.0 * EPS;
+#ifdef PT_HW_RQ
+                bool occluded = trace_occluded_hw(shadow_origin, ls.dir, shadow_max);
+#else
+                bool occluded = trace_occluded(shadow_origin, ls.dir, shadow_max);
+#endif
                 float3 contrib = beta * f * ls.radiance * mis_w / ls.pdf;
                 if (!occluded)
                     radiance += contrib;
                 if (dbg) {
                     debug_trace[0].bounces[bounce].nee_mis_w = mis_w;
-                    // visibility disagreeing between HW and SW traversal at
-                    // identical geometry is the fake-glass passthrough split
                     debug_trace[0].bounces[bounce].nee_visible = occluded ? 0u : 1u;
                     debug_trace[0].bounces[bounce].nee_contribution = occluded ? float3(0, 0, 0)
                                                                                : contrib;
@@ -300,12 +310,8 @@ void main(uint3 tid: SV_DispatchThreadID) {
     uint rng_state = seed_rng(pixel_index, cam.sample_index);
 
     bool dbg = dbg_on(pixel_index);
-    // Mega is compiled without PT_LUTS / PT_RESTIR / PT_SSS_WALK and has no
-    // ray-query variant, so its config word is a constant — recorded anyway so
-    // an A/B diff against a wavefront capture states the difference outright
-    // instead of leaving it to be remembered.
     if (dbg)
-        dbg_begin(pixel_index, DEBUG_BACKEND_MEGA, 0u);
+        dbg_begin(pixel_index, DEBUG_BACKEND_MEGA, MEGA_CONFIG);
 
     // one sampler for the whole path (rebased per bounce inside path_trace), so
     // the megakernel reference runs the exact same sampler as the wavefront.

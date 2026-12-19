@@ -188,8 +188,7 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
     }
 
     let read = |name: &str| read_spv(&shader_dir.join("out").join(name));
-    // HW ray-query variants are optional: a missing file degrades the reload
-    // to software-only instead of failing it
+    // Missing ray-query variants select software traversal for that backend.
     let read_opt = |name: &str| match read_spv(&shader_dir.join("out").join(name)) {
         Ok(spv) => Some(spv),
         Err(err) => {
@@ -210,6 +209,7 @@ fn compile_all_shaders(shader_dir: &Path) -> Result<PtShaderSet, String> {
         restir_gi_temporal: read("pt_restir_gi_temporal.spv")?,
         restir_gi_spatial: read("pt_restir_gi_spatial.spv")?,
         restir_gi_resolve: read("pt_restir_gi_resolve.spv")?,
+        mega_hw: read_opt("pt_mega_hw.spv"),
         intersect_hw: read_opt("pt_intersect_hw.spv"),
         shadow_hw: read_opt("pt_shadow_hw.spv"),
         restir_temporal_hw: read_opt("pt_restir_di_temporal_hw.spv"),

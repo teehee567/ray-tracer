@@ -15,17 +15,14 @@ import queues;
 import restir_gi_common;
 import debug;
 
-// PtPush.flags bits -> header.config bits. Kept as a helper so the mapping is
-// stated once; mega records config = 0 because its features are compile-time.
+// PtPush.flags bits -> header.config bits. Mega records its compile-time config.
 uint dbg_config_from_flags(uint flags) {
     uint cfg = 0u;
     if ((flags & PT_FLAG_RESTIR_DI) != 0u) cfg |= DBG_CFG_RESTIR_DI;
     if ((flags & PT_FLAG_RESTIR_GI) != 0u) cfg |= DBG_CFG_RESTIR_GI;
     if ((flags & PT_FLAG_RESTIR_UNBIASED) != 0u) cfg |= DBG_CFG_UNBIASED;
-    // LUTS/SSS_WALK are compile defines on the wavefront shade kernel, always
-    // on for this binary; record them so an A/B diff against mega (which has
-    // neither) is explicit. HW_RQ is a host-side pipeline swap raygen can't
-    // see, so it is not recorded here — observe it via nee_visible instead.
+    if ((flags & PT_FLAG_HW_RQ) != 0u) cfg |= DBG_CFG_HW_RQ;
+    // LUTS and SSS_WALK are compile defines on the wavefront shade kernel.
     cfg |= DBG_CFG_LUTS | DBG_CFG_SSS_WALK;
     return cfg;
 }

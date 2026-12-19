@@ -1,7 +1,7 @@
 //! Per-pixel debug probe record — the host mirror of `debug.slang`.
 //!
 //! One `DebugTrace` lives at descriptor set 0 binding 13 (set 0 because the
-//! megakernel's pipeline layout is set-0-only, and both backends must be able
+//! software megakernel uses only set 0, and both backends must be able
 //! to write the same record). A kernel writes it only when
 //! `cam.debug_flags & DBG_PROBE` and `slot == cam.debug_pixel`, so at most one
 //! thread per dispatch touches it and no atomics are needed.

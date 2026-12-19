@@ -2,7 +2,7 @@
 // (Burley 2020 JCGT, "Practical Hash-based Owen Scrambling"), or
 // Sobol–Burley with blue-noise pixel ordering (Ahmed & Wonka 2020, the
 // Cycles 4.x pattern). Zero descriptor bindings — everything derives from
-// (pixel, frame, bounce, dimension slot), so the megakernel (set 0 only)
+// (pixel, frame, bounce, dimension slot), so the megakernel
 // runs the exact same sampler.
 //
 // Dimensions are hash-padded GROUPS: each 1D/2D draw owns a group id

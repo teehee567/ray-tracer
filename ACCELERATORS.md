@@ -70,6 +70,8 @@ Build bottom-up: start with one leaf per primitive, repeatedly merge the pair wi
 
 ## 2. BVH Traversal Variants
 
+The [GPU BVH traversal tutorial](GPU_BVH_TRAVERSAL.md) works through ray intersections, binned SAH, stack traversal, Vulkan instance masks and shadow queries using one two-triangle scene.
+
 ### 2a. Stackless Traversal (Rope BVH)
 Precompute "ropes" — pointers to the next subtree to visit when backtracking. Eliminates the stack entirely. Useful on GPUs where per-thread stacks are expensive in register pressure.
 

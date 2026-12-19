@@ -15,7 +15,7 @@
 // below need `cam`, and bindings.slang importing debug would be circular.
 // gbuffer.slang owns its set-1 bindings the same way.
 //
-// Set 0, not set 1: the megakernel's pipeline layout is set-0-only
+// The software megakernel's pipeline layout is set-0-only
 // (path_tracer/mod.rs), and both backends must write the same record. Keep the
 // write reachable in every kernel that imports this — if Slang dead-strips
 // `debug_trace` out of mega, the set-0 layout the wavefront pipelines are

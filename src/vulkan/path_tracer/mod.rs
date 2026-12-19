@@ -16,7 +16,7 @@ use crate::vulkan::core::context::VulkanContext;
 use crate::vulkan::core::image::{
     Image, ImageDesc, TextureDesc, cmd_transition_image_layout, create_texture,
 };
-use crate::vulkan::core::pipeline::create_compute_pipeline;
+use crate::vulkan::core::pipeline::{create_compute_pipeline, create_compute_pipeline_with_layout};
 use crate::vulkan::core::reflect::{ReflectedBinding, reflect_descriptor_bindings};
 use crate::vulkan::core::sampler::{SamplerDesc, create_sampler};
 use crate::vulkan::utils::stage_timer::StageTimer;
@@ -49,7 +49,8 @@ pub struct PtShaderSet {
     pub restir_gi_temporal: Vec<u8>,
     pub restir_gi_spatial: Vec<u8>,
     pub restir_gi_resolve: Vec<u8>,
-    /// Hardware ray-query variants (-DPT_HW_RQ); None degrades to SW-only.
+    /// The megakernel and wavefront hardware variants can fall back independently.
+    pub mega_hw: Option<Vec<u8>>,
     pub intersect_hw: Option<Vec<u8>>,
     pub shadow_hw: Option<Vec<u8>>,
     pub restir_temporal_hw: Option<Vec<u8>>,
@@ -57,6 +58,7 @@ pub struct PtShaderSet {
 }
 
 impl PtShaderSet {
+    /// Wavefront dispatch needs the complete group of tracing kernels.
     pub fn has_hw_variants(&self) -> bool {
         self.intersect_hw.is_some()
             && self.shadow_hw.is_some()
@@ -113,16 +115,16 @@ impl PathTracer {
             );
         }
 
-        // wavefront first: it validates its own merged interface and swaps
-        // atomically, so a rejected reload leaves everything running
-        self.wavefront.rebuild_pipelines(device, set)?;
-
-        let (pipeline_layout, pipeline) =
-            create_compute_pipeline(device, self.descriptor_set_layout, &set.mega)?;
+        // Stage the software megakernel before committing any replacements.
+        // Its unchanged set-0 interface lets us keep the current layout.
+        let pipeline =
+            create_compute_pipeline_with_layout(device, self.pipeline_layout, &set.mega)?;
+        if let Err(err) = self.wavefront.rebuild_pipelines(device, set, &reflected) {
+            device.destroy_pipeline(pipeline, None);
+            return Err(err);
+        }
         device.destroy_pipeline(self.pipeline, None);
-        device.destroy_pipeline_layout(self.pipeline_layout, None);
         self.pipeline = pipeline;
-        self.pipeline_layout = pipeline_layout;
         Ok(())
     }
 
@@ -257,15 +259,27 @@ impl PathTracer {
         let (pipeline_layout, pipeline) =
             create_compute_pipeline(&ctx.device, descriptor_set_layout, PATH_TRACER_SPV)?;
 
-        // hardware ray query: BLAS/TLAS over the scene, when the device can
+        // A mixed scene can need a second BLAS. Keep the software renderer
+        // usable if the device cannot fit the ray-query structures.
         let accel = if ctx.ray_query_supported {
-            AccelStructures::build(ctx, scene)?
+            match AccelStructures::build(ctx, scene) {
+                Ok(accel) => accel,
+                Err(e)
+                    if e.downcast_ref::<vk::Result>()
+                        == Some(&vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) =>
+                {
+                    log::warn!("Not enough GPU memory for ray queries, using software BVH");
+                    None
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
         let wavefront = Wavefront::new(
             ctx,
             descriptor_set_layout,
+            &binding_signature,
             extent,
             accel.as_ref().map(|a| a.tlas),
         )?;
@@ -524,19 +538,26 @@ impl PathTracer {
                         &[] as &[vk::ImageMemoryBarrier],
                     );
 
-                    device.cmd_bind_pipeline(
-                        command_buffer,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipeline,
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        command_buffer,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipeline_layout,
-                        0,
-                        &[self.descriptor_sets[frame_index]],
-                        &[],
-                    );
+                    let scene_set = self.descriptor_sets[frame_index];
+                    if !use_hw_rq
+                        || !self
+                            .wavefront
+                            .bind_hw_mega(device, command_buffer, scene_set)
+                    {
+                        device.cmd_bind_pipeline(
+                            command_buffer,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipeline,
+                        );
+                        device.cmd_bind_descriptor_sets(
+                            command_buffer,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipeline_layout,
+                            0,
+                            &[scene_set],
+                            &[],
+                        );
+                    }
 
                     let groups_x = render_extent.x.div_ceil(TILE_SIZE);
                     let groups_y = render_extent.y.div_ceil(TILE_SIZE);
@@ -559,8 +580,12 @@ impl PathTracer {
     }
 
     /// HW ray-query pipelines are ready (device support + AS + shaders).
-    pub fn hw_ray_query_available(&self) -> bool {
-        self.accel.is_some() && self.wavefront.has_hw_pipelines()
+    pub fn hw_ray_query_available(&self, mode: PtDispatch) -> bool {
+        match mode {
+            PtDispatch::Wavefront => self.wavefront.has_hw_pipelines(),
+            PtDispatch::Megakernel => self.wavefront.has_hw_mega(),
+            PtDispatch::Off => false,
+        }
     }
 
     /// Read the probe record for a completed frame out of its persistent

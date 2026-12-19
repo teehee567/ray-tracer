@@ -6,8 +6,7 @@
 //                       it is the authoritative path for the furnace gates.
 //   PT_LUTS undefined — analytic fits (Karis/Lazarov split-sum env-BRDF fit
 //                       plus a TIR-aware dielectric approximation). Used by
-//                       the megakernel, which must stay descriptor-set-0-only
-//                       (the current host reflects set 0 exclusively).
+//                       both megakernel variants.
 //
 // Parameterization (matches lut_bake.slang exactly):
 //   x: mu    = cos(theta_o) in (0, 1]

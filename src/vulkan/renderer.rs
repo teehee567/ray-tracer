@@ -70,8 +70,7 @@ pub struct VulkanRenderer {
     restir_unbiased: bool,
     /// Bounce cap of the wavefront host loop (and mega's, via the camera UBO).
     max_bounces: u32,
-    /// Trace with VK_KHR_ray_query instead of the software BVH (wavefront
-    /// only; requires device support — falls back silently otherwise).
+    /// Prefer hardware traversal when the active path tracer supports it.
     hw_ray_query: bool,
     /// Path-sampling sequence (PCG / Sobol–Burley / + blue noise), handed to
     /// the shaders through the camera UBO.
@@ -180,10 +179,24 @@ impl VulkanRenderer {
         let _ = sender.try_send(PushGui::HeatmapInfo {
             max_depth: self.heatmap.max_depth(),
         });
-        let _ = sender.try_send(PushGui::Capabilities {
-            hw_ray_query: self.path_tracer.hw_ray_query_available(),
-        });
         self.gui_sender = Some(sender);
+        self.send_capabilities();
+    }
+
+    fn dispatch_mode(&self) -> PtDispatch {
+        match self.render_mode {
+            RenderMode::PathTracer => PtDispatch::Wavefront,
+            RenderMode::Megakernel => PtDispatch::Megakernel,
+            RenderMode::BvhHeatmap => PtDispatch::Off,
+        }
+    }
+
+    fn send_capabilities(&self) {
+        if let Some(sender) = &self.gui_sender {
+            let _ = sender.try_send(PushGui::Capabilities {
+                hw_ray_query: self.path_tracer.hw_ray_query_available(self.dispatch_mode()),
+            });
+        }
     }
 
     pub fn handle_resize(&mut self, width: u32, height: u32) {
@@ -247,6 +260,7 @@ impl VulkanRenderer {
         self.ctx.device.device_wait_idle()?;
         self.path_tracer.rebuild_pipelines(&self.ctx.device, set)?;
         self.last_shader_spv = Some(set.clone());
+        self.send_capabilities();
         // restart accumulation so old-shader samples aren't blended in
         self.reset_accumulator();
         Ok(())
@@ -276,6 +290,7 @@ impl VulkanRenderer {
         }
         self.path_tracer.destroy(&self.ctx);
         self.path_tracer = new_path_tracer;
+        self.send_capabilities();
         self.scene = new_scene;
         self.path_tracer.upload_scene(&self.ctx, &self.scene)?;
 
@@ -367,11 +382,7 @@ impl VulkanRenderer {
             .device
             .reset_command_buffer(command_buffer, vk::CommandBufferResetFlags::empty())?;
 
-        let mode = match self.render_mode {
-            RenderMode::PathTracer => PtDispatch::Wavefront,
-            RenderMode::Megakernel => PtDispatch::Megakernel,
-            RenderMode::BvhHeatmap => PtDispatch::Off,
-        };
+        let mode = self.dispatch_mode();
         let path_trace = mode != PtDispatch::Off;
         // freeze accumulation counter if showing heatmap
         if path_trace {
@@ -453,10 +464,9 @@ impl VulkanRenderer {
                 PushRender::SetRenderMode(mode) => {
                     if *mode != self.render_mode {
                         self.render_mode = *mode;
-                        // wavefront and megakernel are different estimators
-                        // (mega lacks PT_LUTS/PT_RESTIR/PT_SSS_WALK and always
-                        // traverses in software) — blending them into one
-                        // accumulator makes the image depend on switch count
+                        self.send_capabilities();
+                        // Reset on estimator changes. The megakernel uses
+                        // analytic albedo and has no ReSTIR or SSS walk.
                         self.reset_accumulator();
                     }
                 }

@@ -45,12 +45,10 @@ pub unsafe fn create_compute_pipeline_with_layout(
         .layout(pipeline_layout)
         .stage(stage_info);
 
-    let pipeline = device
-        .create_compute_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-        .map_err(|(_, e)| anyhow!("compute pipeline creation failed: {e}"))?[0];
-    info!("Created a Compute Pipeline: {:?}", pipeline);
-
+    let result = device.create_compute_pipelines(vk::PipelineCache::null(), &[pipeline_info], None);
     device.destroy_shader_module(shader, None);
+    let pipeline = result.map_err(|(_, e)| anyhow!("compute pipeline creation failed: {e}"))?[0];
+    info!("Created a Compute Pipeline: {:?}", pipeline);
 
     Ok(pipeline)
 }

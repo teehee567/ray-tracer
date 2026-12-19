@@ -24,8 +24,7 @@ if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 :: Slang path tracer (BIGPLAN Phase 0). SLANGC env var overrides the SDK copy.
 :: -matrix-layout-column-major is mandatory: glam is column-major and without
 :: it camera.rotation silently transposes.
-:: PT_LUTS switches albedo_luts.slang to the baked set-1 LUTs; only the
-:: wavefront shade kernel gets it — mega must stay descriptor-set-0-only.
+:: Both megakernels use the analytic fallback without PT_LUTS.
 if "%SLANGC%"=="" set SLANGC=%VULKAN_SDK%\Bin\slangc.exe
 "%SLANGC%" -v
 set SLANG_FLAGS=-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major -I .\src\shaders\pt\modules -I .\src\shaders\pt\modules\bsdf -entry main -stage compute
@@ -47,6 +46,7 @@ set SLANG_FLAGS=-target spirv -profile spirv_1_5 -O2 -matrix-layout-column-major
 
 :: Hardware ray-query variants (VK_KHR_ray_query, SPV_KHR_ray_query). Same
 :: kernels with -DPT_HW_RQ; selected at runtime when the device supports it.
+"%SLANGC%" .\src\shaders\pt\kernels\mega.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_mega_hw.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\intersect.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_intersect_hw.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\shadow.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_shadow_hw.spv" || exit /b 1
 "%SLANGC%" .\src\shaders\pt\kernels\restir_di_temporal.slang %SLANG_FLAGS% -DPT_HW_RQ -o "%OUTPUT_DIR%\pt_restir_di_temporal_hw.spv" || exit /b 1

@@ -1,6 +1,5 @@
 // Wavefront working set: descriptor set 1 declarations + queue mechanics
-// (BIGPLAN §2.2, §2.3). Only the wavefront kernels import this module — the
-// megakernel must stay descriptor-set-0-only.
+// (BIGPLAN §2.2, §2.3). Only the wavefront kernels need queues.
 //
 // Path state is SoA, indexed by slot == pixel == y*W + x, forever (design
 // invariant #1). Queues carry uint path indices; at most one continuation
@@ -64,6 +63,7 @@ static const uint PT_FLAG_HISTORY_VALID = 2;   // prev reservoirs/G-buffer usabl
 static const uint PT_FLAG_RESTIR_UNBIASED = 4; // Alg. 6 / GRIS 1/Z reuse (off = biased 1/M)
 static const uint PT_FLAG_RESTIR_GI = 8;       // ReSTIR GI records indirect samples at b == 0
 static const uint PT_FLAG_RESTIR_PARITY = 16;  // current G-buffer ping-pong index
+static const uint PT_FLAG_HW_RQ = 32;          // selected traversal backend for the probe
 
 // Append `payload` to queue `qid`, keeping groups_x == ceil(count/GROUP) so
 // the header doubles as the indirect dispatch args. idx % GROUP == 0 fires

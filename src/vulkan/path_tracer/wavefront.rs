@@ -54,6 +54,7 @@ const FLAG_HISTORY_VALID: u32 = 2;
 const FLAG_RESTIR_UNBIASED: u32 = 4;
 const FLAG_RESTIR_GI: u32 = 8;
 const FLAG_RESTIR_PARITY: u32 = 16;
+const FLAG_HW_RQ: u32 = 32;
 
 const RAYGEN_SPV: &[u8] = include_bytes!("../../shaders/out/pt_raygen.spv");
 const INTERSECT_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect.spv");
@@ -66,6 +67,7 @@ const RESTIR_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_di
 const RESTIR_GI_TEMPORAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_temporal.spv");
 const RESTIR_GI_SPATIAL_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_spatial.spv");
 const RESTIR_GI_RESOLVE_SPV: &[u8] = include_bytes!("../../shaders/out/pt_restir_gi_resolve.spv");
+const MEGA_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_mega_hw.spv");
 const INTERSECT_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_intersect_hw.spv");
 const SHADOW_HW_SPV: &[u8] = include_bytes!("../../shaders/out/pt_shadow_hw.spv");
 const RESTIR_TEMPORAL_HW_SPV: &[u8] =
@@ -94,6 +96,9 @@ struct Pipelines {
     restir_gi_temporal: vk::Pipeline,
     restir_gi_spatial: vk::Pipeline,
     restir_gi_resolve: vk::Pipeline,
+    hw: Option<HwPipelines>,
+    // The hardware megakernel shares the wavefront layout and TLAS at set 1.
+    mega_hw: Option<vk::Pipeline>,
 }
 
 /// Hardware ray-query replacements for the tracing kernels; the rest are
@@ -106,82 +111,82 @@ struct HwPipelines {
     restir_gi_resolve: vk::Pipeline,
 }
 
-impl HwPipelines {
-    unsafe fn create(
-        device: &Device,
-        layout: vk::PipelineLayout,
-        set: &PtShaderSet,
-    ) -> Result<Option<Self>> {
-        let (Some(intersect), Some(shadow), Some(restir_temporal), Some(restir_gi_resolve)) = (
-            set.intersect_hw.as_ref(),
-            set.shadow_hw.as_ref(),
-            set.restir_temporal_hw.as_ref(),
-            set.restir_gi_resolve_hw.as_ref(),
-        ) else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            intersect: create_compute_pipeline_with_layout(device, layout, intersect)?,
-            shadow: create_compute_pipeline_with_layout(device, layout, shadow)?,
-            restir_temporal: create_compute_pipeline_with_layout(device, layout, restir_temporal)?,
-            restir_gi_resolve: create_compute_pipeline_with_layout(
-                device,
-                layout,
-                restir_gi_resolve,
-            )?,
-        }))
-    }
-
-    unsafe fn destroy(&mut self, device: &Device) {
-        for p in [
-            self.intersect,
-            self.shadow,
-            self.restir_temporal,
-            self.restir_gi_resolve,
-        ] {
-            device.destroy_pipeline(p, None);
-        }
-    }
-}
-
 impl Pipelines {
     unsafe fn create(
         device: &Device,
         layout: vk::PipelineLayout,
         set: &PtShaderSet,
+        with_hw: bool,
     ) -> Result<Self> {
-        Ok(Self {
-            raygen: create_compute_pipeline_with_layout(device, layout, &set.raygen)?,
-            intersect: create_compute_pipeline_with_layout(device, layout, &set.intersect)?,
-            shade: create_compute_pipeline_with_layout(device, layout, &set.shade)?,
-            shadow: create_compute_pipeline_with_layout(device, layout, &set.shadow)?,
-            accumulate: create_compute_pipeline_with_layout(device, layout, &set.accumulate)?,
-            lut_bake: create_compute_pipeline_with_layout(device, layout, &set.lut_bake)?,
-            restir_temporal: create_compute_pipeline_with_layout(
-                device,
-                layout,
-                &set.restir_temporal,
-            )?,
-            restir_spatial: create_compute_pipeline_with_layout(device, layout, &set.restir_spatial)?,
-            restir_gi_temporal: create_compute_pipeline_with_layout(
-                device,
-                layout,
-                &set.restir_gi_temporal,
-            )?,
-            restir_gi_spatial: create_compute_pipeline_with_layout(
-                device,
-                layout,
-                &set.restir_gi_spatial,
-            )?,
-            restir_gi_resolve: create_compute_pipeline_with_layout(
-                device,
-                layout,
-                &set.restir_gi_resolve,
-            )?,
-        })
+        // Keep the old pipelines live until the complete replacement is ready.
+        // A later failure must also free any handles created earlier in the batch.
+        let mut pending = Vec::new();
+        let mut make = |spv: &[u8]| -> Result<vk::Pipeline> {
+            let pipeline = create_compute_pipeline_with_layout(device, layout, spv)?;
+            pending.push(pipeline);
+            Ok(pipeline)
+        };
+        let result = (|| -> Result<Self> {
+            let hw = match (
+                with_hw,
+                &set.intersect_hw,
+                &set.shadow_hw,
+                &set.restir_temporal_hw,
+                &set.restir_gi_resolve_hw,
+            ) {
+                (true, Some(intersect), Some(shadow), Some(temporal), Some(resolve)) => {
+                    Some(HwPipelines {
+                        intersect: make(intersect)?,
+                        shadow: make(shadow)?,
+                        restir_temporal: make(temporal)?,
+                        restir_gi_resolve: make(resolve)?,
+                    })
+                }
+                _ => None,
+            };
+            let mega_hw = if with_hw {
+                set.mega_hw.as_deref().map(&mut make).transpose()?
+            } else {
+                None
+            };
+            Ok(Self {
+                raygen: make(&set.raygen)?,
+                intersect: make(&set.intersect)?,
+                shade: make(&set.shade)?,
+                shadow: make(&set.shadow)?,
+                accumulate: make(&set.accumulate)?,
+                lut_bake: make(&set.lut_bake)?,
+                restir_temporal: make(&set.restir_temporal)?,
+                restir_spatial: make(&set.restir_spatial)?,
+                restir_gi_temporal: make(&set.restir_gi_temporal)?,
+                restir_gi_spatial: make(&set.restir_gi_spatial)?,
+                restir_gi_resolve: make(&set.restir_gi_resolve)?,
+                hw,
+                mega_hw,
+            })
+        })();
+        if result.is_err() {
+            for pipeline in pending {
+                device.destroy_pipeline(pipeline, None);
+            }
+        }
+        result
     }
 
     unsafe fn destroy(&mut self, device: &Device) {
+        if let Some(pipeline) = self.mega_hw.take() {
+            device.destroy_pipeline(pipeline, None);
+        }
+        if let Some(hw) = self.hw.take() {
+            for p in [
+                hw.intersect,
+                hw.shadow,
+                hw.restir_temporal,
+                hw.restir_gi_resolve,
+            ] {
+                device.destroy_pipeline(p, None);
+            }
+        }
         for p in [
             self.raygen,
             self.intersect,
@@ -400,10 +405,7 @@ pub struct Wavefront {
     set1: vk::DescriptorSet,
     set2: Vec<vk::DescriptorSet>, // per frame in flight (prev-camera UBO)
     pipelines: Pipelines,
-    /// HW ray-query replacements for intersect/shadow/restir_temporal; None
-    /// when the device (or the compiled shader set) lacks them.
-    pipelines_hw: Option<HwPipelines>,
-    /// TLAS bound at set 1 binding 19 when HW pipelines exist.
+    /// TLAS bound at set 1 binding 19 when the scene supports ray queries.
     tlas: Option<vk::AccelerationStructureKHR>,
     buffers: PathBuffers,
     restir: RestirResources,
@@ -431,6 +433,7 @@ fn embedded_shader_set() -> PtShaderSet {
         restir_gi_temporal: RESTIR_GI_TEMPORAL_SPV.to_vec(),
         restir_gi_spatial: RESTIR_GI_SPATIAL_SPV.to_vec(),
         restir_gi_resolve: RESTIR_GI_RESOLVE_SPV.to_vec(),
+        mega_hw: Some(MEGA_HW_SPV.to_vec()),
         intersect_hw: Some(INTERSECT_HW_SPV.to_vec()),
         shadow_hw: Some(SHADOW_HW_SPV.to_vec()),
         restir_temporal_hw: Some(RESTIR_TEMPORAL_HW_SPV.to_vec()),
@@ -438,10 +441,14 @@ fn embedded_shader_set() -> PtShaderSet {
     }
 }
 
-/// Merged interface. With `with_hw` the HW tracing kernels join the union, so
-/// the set-1 layout gains the acceleration-structure binding (19); SW
-/// pipelines on that layout simply never touch it.
-fn reflect_wavefront(set: &PtShaderSet, with_hw: bool) -> Result<Vec<ReflectedBinding>> {
+/// The hardware megakernel binds only the scene set and the existing TLAS.
+/// Validate it independently so optional shader files can appear or disappear
+/// on reload without changing either descriptor layout.
+fn reflect_wavefront(
+    set: &PtShaderSet,
+    with_hw: bool,
+    scene_bindings: &[ReflectedBinding],
+) -> Result<Vec<ReflectedBinding>> {
     let mut kernels: Vec<&Vec<u8>> = vec![
         &set.raygen,
         &set.intersect,
@@ -455,7 +462,7 @@ fn reflect_wavefront(set: &PtShaderSet, with_hw: bool) -> Result<Vec<ReflectedBi
         &set.restir_gi_spatial,
         &set.restir_gi_resolve,
     ];
-    if with_hw {
+    if with_hw && set.has_hw_variants() {
         kernels.extend(
             [
                 &set.intersect_hw,
@@ -467,10 +474,37 @@ fn reflect_wavefront(set: &PtShaderSet, with_hw: bool) -> Result<Vec<ReflectedBi
             .filter_map(|spv| spv.as_ref()),
         );
     }
-    let kernels = kernels
+    let mut kernels = kernels
         .iter()
         .map(|spv| reflect_descriptor_bindings(spv, vk::ShaderStageFlags::COMPUTE))
         .collect::<Result<Vec<_>>>()?;
+    if with_hw {
+        let tlas = ReflectedBinding {
+            set: 1,
+            binding: 19,
+            descriptor_type: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+            count: 1,
+            is_runtime_array: false,
+            stages: vk::ShaderStageFlags::COMPUTE,
+        };
+        if let Some(mega) = &set.mega_hw {
+            let bindings = reflect_descriptor_bindings(mega, vk::ShaderStageFlags::COMPUTE)?;
+            if !bindings.contains(&tlas)
+                || !bindings
+                    .iter()
+                    .any(|b| b.set == 0 && b.binding == super::DEBUG_TRACE_BINDING)
+                || bindings
+                    .iter()
+                    .any(|b| b != &tlas && !scene_bindings.contains(b))
+            {
+                bail!(
+                    "hardware megakernel must retain the scene probe and TLAS bindings and use no extra descriptors"
+                );
+            }
+        }
+        // Keep the TLAS slot even if all HW variants are absent on this reload.
+        kernels.push(vec![tlas]);
+    }
     merge_reflected(&kernels)
 }
 
@@ -478,13 +512,14 @@ impl Wavefront {
     pub unsafe fn new(
         ctx: &VulkanContext,
         set0_layout: vk::DescriptorSetLayout,
+        scene_bindings: &[ReflectedBinding],
         extent: vk::Extent2D,
         tlas: Option<vk::AccelerationStructureKHR>,
     ) -> Result<Self> {
         let device = &ctx.device;
         let shaders = embedded_shader_set();
-        let with_hw = tlas.is_some() && shaders.has_hw_variants();
-        let binding_signature = reflect_wavefront(&shaders, with_hw)?;
+        let with_hw = tlas.is_some();
+        let binding_signature = reflect_wavefront(&shaders, with_hw, scene_bindings)?;
         let frame_count = crate::vulkan::constants::OFFSCREEN_FRAME_COUNT;
 
         let set1_bindings = layout_bindings_for_set(&binding_signature, 1, &[])?;
@@ -506,12 +541,7 @@ impl Wavefront {
             .push_constant_ranges(&push_ranges);
         let pipeline_layout = device.create_pipeline_layout(&layout_info, None)?;
 
-        let pipelines = Pipelines::create(device, pipeline_layout, &shaders)?;
-        let pipelines_hw = if with_hw {
-            HwPipelines::create(device, pipeline_layout, &shaders)?
-        } else {
-            None
-        };
+        let pipelines = Pipelines::create(device, pipeline_layout, &shaders, with_hw)?;
 
         // set 2 is per frame in flight (its prev-camera UBO is host-written
         // once the frame fence signals); set 1 is a single instance
@@ -584,8 +614,7 @@ impl Wavefront {
             set1,
             set2,
             pipelines,
-            pipelines_hw,
-            tlas: if with_hw { tlas } else { None },
+            tlas,
             buffers,
             restir,
             lut_e_ggx,
@@ -736,27 +765,23 @@ impl Wavefront {
 
     /// Swap in freshly compiled kernels (hot reload). The merged set-1
     /// interface must be unchanged; LUTs are re-baked on the next frame.
-    pub unsafe fn rebuild_pipelines(&mut self, device: &Device, set: &PtShaderSet) -> Result<()> {
+    pub unsafe fn rebuild_pipelines(
+        &mut self,
+        device: &Device,
+        set: &PtShaderSet,
+        scene_bindings: &[ReflectedBinding],
+    ) -> Result<()> {
         let with_hw = self.tlas.is_some();
-        let reflected = reflect_wavefront(set, with_hw)?;
+        let reflected = reflect_wavefront(set, with_hw, scene_bindings)?;
         if reflected != self.binding_signature {
             bail!(
                 "wavefront binding interface changed; keeping current pipelines.\n  reloaded: {reflected:?}\n  expected: {:?}",
                 self.binding_signature
             );
         }
-        let new_pipelines = Pipelines::create(device, self.pipeline_layout, set)?;
-        let new_pipelines_hw = if with_hw {
-            HwPipelines::create(device, self.pipeline_layout, set)?
-        } else {
-            None
-        };
+        let new_pipelines = Pipelines::create(device, self.pipeline_layout, set, with_hw)?;
         self.pipelines.destroy(device);
         self.pipelines = new_pipelines;
-        if let Some(hw) = &mut self.pipelines_hw {
-            hw.destroy(device);
-        }
-        self.pipelines_hw = new_pipelines_hw;
         self.luts_baked = false;
         Ok(())
     }
@@ -783,7 +808,7 @@ impl Wavefront {
     ) {
         // HW ray-query kernel substitutions (same layout, same queues)
         let hw = if use_hw_rq {
-            self.pipelines_hw.as_ref()
+            self.pipelines.hw.as_ref()
         } else {
             None
         };
@@ -841,7 +866,8 @@ impl Wavefront {
             | if restir_gi { FLAG_RESTIR_GI } else { 0 }
             | if restir_any && history_valid { FLAG_HISTORY_VALID } else { 0 }
             | if restir_any && restir_unbiased { FLAG_RESTIR_UNBIASED } else { 0 }
-            | if restir_any && restir_parity { FLAG_RESTIR_PARITY } else { 0 };
+            | if restir_any && restir_parity { FLAG_RESTIR_PARITY } else { 0 }
+            | if hw.is_some() { FLAG_HW_RQ } else { 0 };
 
         // raygen reads pt_push.flags (the GI-clear gate) and runs before the
         // per-bounce push below, so seed the push constant up front.
@@ -1014,14 +1040,38 @@ impl Wavefront {
 
     /// HW ray-query pipelines exist (device + shader support).
     pub fn has_hw_pipelines(&self) -> bool {
-        self.pipelines_hw.is_some()
+        self.pipelines.hw.is_some()
+    }
+
+    pub fn has_hw_mega(&self) -> bool {
+        self.pipelines.mega_hw.is_some()
+    }
+
+    /// Reuse this frame's scene set and the scene-lifetime TLAS. No queues,
+    /// push constants, or set-2 reservoirs participate in this dispatch.
+    pub unsafe fn bind_hw_mega(
+        &self,
+        device: &Device,
+        cb: vk::CommandBuffer,
+        scene_set: vk::DescriptorSet,
+    ) -> bool {
+        let Some(pipeline) = self.pipelines.mega_hw else {
+            return false;
+        };
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(
+            cb,
+            vk::PipelineBindPoint::COMPUTE,
+            self.pipeline_layout,
+            0,
+            &[scene_set, self.set1],
+            &[],
+        );
+        true
     }
 
     pub unsafe fn destroy(&mut self, device: &Device) {
         self.pipelines.destroy(device);
-        if let Some(hw) = &mut self.pipelines_hw {
-            hw.destroy(device);
-        }
         device.destroy_pipeline_layout(self.pipeline_layout, None);
         device.destroy_descriptor_pool(self.pool, None);
         device.destroy_descriptor_set_layout(self.set1_layout, None);
@@ -1037,4 +1087,33 @@ impl Wavefront {
 /// &[u32] -> &[u8] for push constants (avoids a bytemuck dependency).
 fn bytemuck_bytes(words: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_hardware_reload_preserves_descriptor_layouts() -> Result<()> {
+        let mut shaders = embedded_shader_set();
+        let scene = reflect_descriptor_bindings(
+            super::super::PATH_TRACER_SPV,
+            vk::ShaderStageFlags::COMPUTE,
+        )?;
+        let hardware = reflect_wavefront(&shaders, true, &scene)?;
+        let software = reflect_wavefront(&shaders, false, &scene)?;
+        assert!(hardware.iter().any(|b| b.set == 1 && b.binding == 19));
+        assert!(!software.iter().any(|b| b.set == 1 && b.binding == 19));
+
+        shaders.mega_hw = None;
+        assert_eq!(reflect_wavefront(&shaders, true, &scene)?, hardware);
+        shaders.intersect_hw = None;
+        assert_eq!(reflect_wavefront(&shaders, true, &scene)?, hardware);
+
+        // A software module in the hardware slot is missing the TLAS.
+        shaders.mega_hw = Some(super::super::PATH_TRACER_SPV.to_vec());
+        assert!(reflect_wavefront(&shaders, true, &scene).is_err());
+        assert_eq!(reflect_wavefront(&shaders, false, &scene)?, software);
+        Ok(())
+    }
 }

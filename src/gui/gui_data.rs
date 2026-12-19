@@ -210,7 +210,7 @@ pub enum PushGui {
     HeatmapInfo {
         max_depth: u32,
     },
-    /// One-shot device capabilities, sent when the render thread starts.
+    /// Active renderer capabilities, refreshed on mode changes and reloads.
     Capabilities {
         hw_ray_query: bool,
     },
@@ -253,7 +253,7 @@ pub struct GuiData {
     pub restir_unbiased: bool,
     /// Path-trace bounce cap (slider, 1..=MAX_BOUNCES).
     pub max_bounces: u32,
-    /// Device supports VK_KHR_ray_query (checkbox hidden otherwise).
+    /// The active path tracer has a usable ray-query pipeline.
     pub hw_rq_supported: bool,
     pub hw_ray_query: bool,
     /// Latest per-kernel wavefront timings, if the wavefront path is active.

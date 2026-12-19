@@ -210,6 +210,8 @@ The tracer employs a progressive rendering approach:
 
 ## Performance
 
+Follow [Build GPU BVH traversal from scratch](GPU_BVH_TRAVERSAL.md) to implement a software BVH and Vulkan ray queries, test them with two triangles, and compare the RTX 3080 Ti measurements.
+
 The Ray Tracer achieves high performance through several optimizations:
 
 - **BVH acceleration**: Efficiently culls non-intersecting geometry

@@ -335,7 +335,9 @@ impl GuiPanels {
                     let _ = self.send(PushRender::SetRestirUnbiased(gui_data.restir_unbiased));
                 }
             }
+        }
 
+        if gui_data.render_mode != RenderMode::BvhHeatmap {
             if gui_data.hw_rq_supported {
                 let previous_hw = gui_data.hw_ray_query;
                 ui.checkbox(&mut gui_data.hw_ray_query, "HW ray query")
@@ -344,9 +346,6 @@ impl GuiPanels {
                     let _ = self.send(PushRender::SetHwRayQuery(gui_data.hw_ray_query));
                 }
             }
-        }
-
-        if gui_data.render_mode != RenderMode::BvhHeatmap {
             let slider = egui::Slider::new(
                 &mut gui_data.max_bounces,
                 1..=crate::vulkan::MAX_BOUNCES,
